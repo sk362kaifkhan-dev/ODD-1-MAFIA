@@ -1344,6 +1344,12 @@
         </p>
       </div>
 
+      <!-- Detective Investigation Secret Result Box (stays visible night + day, follows Hide/Peek) -->
+      <div id="mafia-detective-result-box" class="hidden p-3 rounded-2xl bg-amber-500/15 border border-amber-400/50 text-center space-y-1">
+        <div class="text-[10px] font-extrabold uppercase tracking-wider text-amber-300">🔍 Secret Investigation Report</div>
+        <div id="mafia-detective-result-text" class="text-xs sm:text-sm font-extrabold text-white space-y-1">---</div>
+      </div>
+
       <!-- NIGHT PHASE PANEL -->
       <div id="mafia-night-panel" class="flex-1 rounded-3xl bg-gradient-to-b from-indigo-950/90 to-slate-900/95 border border-indigo-500/40 p-4 shadow-2xl space-y-3">
         <div class="flex items-center justify-between gap-2">
@@ -1358,12 +1364,6 @@
           <span id="mafia-night-status-pill" class="px-2.5 py-1 rounded-xl bg-indigo-500/20 border border-indigo-400/30 text-[11px] font-extrabold text-indigo-200 shrink-0">
             0 / 2 Ready
           </span>
-        </div>
-
-        <!-- Detective Investigation Secret Result Box -->
-        <div id="mafia-detective-result-box" class="hidden p-3 rounded-2xl bg-amber-500/15 border border-amber-400/50 text-center space-y-0.5 animate-pop-in">
-          <div class="text-[10px] font-extrabold uppercase tracking-wider text-amber-300">🔍 Secret Investigation Report</div>
-          <div id="mafia-detective-result-text" class="text-xs sm:text-sm font-extrabold text-white">---</div>
         </div>
 
         <div id="mafia-night-targets-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-2"></div>
@@ -2945,6 +2945,14 @@
         const descEl = document.getElementById('mafia-role-desc');
         const eyeEl = document.getElementById('mafia-peek-eye');
         const lblEl = document.getElementById('mafia-peek-toggle-label');
+        // The Detective's report box disappears entirely while the role is
+        // hidden, so a hidden Detective's screen looks the same as everyone else's.
+        const detectiveBoxEl = document.getElementById('mafia-detective-result-box');
+        const detectiveTextEl = document.getElementById('mafia-detective-result-text');
+        if (detectiveBoxEl && detectiveTextEl) {
+          const hasReport = detectiveTextEl.innerHTML.trim() !== '';
+          detectiveBoxEl.classList.toggle('hidden', !isVisible || !hasReport);
+        }
         if (isVisible) {
           titleEl.classList.remove('blur-md', 'opacity-40');
           descEl.classList.remove('hidden');
@@ -3261,7 +3269,9 @@
             const players = Array.isArray(d.players) ? d.players : [];
             const maxP = Number(d.maxPlayers) || 4;
             const hostPlayer = players.find(p => p.uid === d.hostId) || players[0];
-            const hostLastSeen = hostPlayer ? (Number(hostPlayer.lastSeen) || Number(d.createdAt) || 0) : 0;
+            const hostLastSeen = hostPlayer
+              ? (Number((d.presence || {})[hostPlayer.uid]) || Number(hostPlayer.lastSeen) || Number(d.createdAt) || 0)
+              : 0;
             if (players.length > 0 && players.length < maxP && (now - hostLastSeen) < 900000) {
               openRooms.push({ code: docSnap.id, ...d });
             }
@@ -3834,7 +3844,8 @@
     function isPlayerActive(player) {
       if (!player) return false;
       if (player.isBot || player.uid === currentUser.uid) return true;
-      const lastSeen = Number(player.lastSeen) || Number(player.joinedAt) || 0;
+      const presence = (currentRoomData && currentRoomData.presence) || {};
+      const lastSeen = Number(presence[player.uid]) || Number(player.lastSeen) || Number(player.joinedAt) || 0;
       return (Date.now() - lastSeen) < 25000;
     }
 
@@ -3843,13 +3854,12 @@
       roomHeartbeatInterval = setInterval(async () => {
         if (!currentRoomCode || !currentRoomData || !firebaseReady || isLocalFallback || !db) return;
         const players = currentRoomData.players || [];
-        const meIdx = players.findIndex(p => p.uid === currentUser.uid);
-        if (meIdx === -1) return;
+        if (!players.some(p => p.uid === currentUser.uid)) return;
 
-        const updated = [...players];
-        updated[meIdx] = { ...updated[meIdx], lastSeen: Date.now() };
+        // Write only this player's own presence field. Rewriting the whole
+        // players array here used to overwrite fresh scores with stale ones.
         try {
-          await updateDoc(getRoomDocRef(currentRoomCode), { players: updated });
+          await updateDoc(getRoomDocRef(currentRoomCode), { [`presence.${currentUser.uid}`]: Date.now() });
         } catch (e) {}
       }, 10000);
     }
@@ -3864,7 +3874,7 @@
     window.resetLobbyScores = async function () {
       if (!currentRoomData || currentRoomData.hostId !== currentUser.uid) return;
       const resetPlayers = (currentRoomData.players || []).map(p => ({ ...p, score: 0 }));
-      await saveRoomPatch({ players: resetPlayers });
+      await saveRoomPatch({ players: resetPlayers, mafiaRoleHistory: {} });
       showToast('Lobby scoreboard reset to 0 pts!', 'info');
     };
 
@@ -4207,6 +4217,17 @@
       } else {
         currentRoomData = { ...currentRoomData, ...patch };
         renderRoomState(currentRoomData);
+      }
+    }
+
+    // Writes a single vote without touching anyone else's, so simultaneous
+    // votes from different players can't overwrite each other.
+    async function saveSingleVote(voterUid, targetUid) {
+      if (!currentRoomData || !currentRoomCode) return;
+      if (firebaseReady && !isLocalFallback && db) {
+        await updateDoc(getRoomDocRef(currentRoomCode), { [`votes.${voterUid}`]: targetUid });
+      } else {
+        await saveRoomPatch({ votes: { ...(currentRoomData.votes || {}), [voterUid]: targetUid } });
       }
     }
 
@@ -5326,6 +5347,58 @@
     // =========================================================================
     // 22. START NEW ROUND (ALL 6 GAMES + 5-6P DETECTIVE IN MAFIA)
     // =========================================================================
+    // Fair, history-weighted Mafia role draw.
+    // The room remembers how often each player has had each special role.
+    // For every role, players who have had it fewer times than the others
+    // get a much higher chance: each match behind the lowest count makes a
+    // player 4x more likely. It stays random, but over many matches everyone
+    // ends up with roughly the same share of Mafia, Doctor and Detective.
+    const MAFIA_SPECIAL_ROLES = ['MAFIA', 'DOCTOR', 'DETECTIVE'];
+    const ROLE_CATCHUP_FACTOR = 4;
+
+    function assignFairMafiaRoles(players, specialRoles, previousHistory) {
+      const history = {};
+      players.forEach(p => {
+        if (previousHistory[p.uid]) history[p.uid] = { ...previousHistory[p.uid] };
+      });
+
+      // Players who joined since the last match start at the room's current
+      // minimum for each role, so they are neither behind nor ahead.
+      const known = players.filter(p => history[p.uid]);
+      players.forEach(p => {
+        if (history[p.uid]) return;
+        const fresh = {};
+        MAFIA_SPECIAL_ROLES.forEach(role => {
+          fresh[role] = known.length
+            ? Math.min(...known.map(k => Number(history[k.uid][role]) || 0))
+            : 0;
+        });
+        history[p.uid] = fresh;
+      });
+
+      const mafiaRoles = {};
+      let pool = [...players];
+      specialRoles.forEach(role => {
+        const counts = pool.map(p => Number(history[p.uid][role]) || 0);
+        const minCount = Math.min(...counts);
+        const weights = counts.map(c => Math.pow(ROLE_CATCHUP_FACTOR, minCount - c));
+        const total = weights.reduce((a, b) => a + b, 0);
+        let r = Math.random() * total;
+        let pickIdx = pool.length - 1;
+        for (let i = 0; i < pool.length; i++) {
+          r -= weights[i];
+          if (r < 0) { pickIdx = i; break; }
+        }
+        const picked = pool[pickIdx];
+        mafiaRoles[picked.uid] = role;
+        history[picked.uid][role] = (Number(history[picked.uid][role]) || 0) + 1;
+        pool = pool.filter((_, i) => i !== pickIdx);
+      });
+      pool.forEach(p => { mafiaRoles[p.uid] = 'VILLAGER'; });
+
+      return { mafiaRoles, mafiaRoleHistory: history };
+    }
+
     window.startNewRound = async function () {
       if (!currentRoomData || currentRoomData.hostId !== currentUser.uid) return;
       const gType = currentRoomData.gameType || 'ODD_ONE_OUT';
@@ -5406,18 +5479,17 @@
           votes: {}
         });
       } else if (gType === 'MAFIA') {
-        const shuffled = [...currentRoomData.players].sort(() => Math.random() - 0.5);
-        const hasDetective = shuffled.length >= 5;
-        const mafiaRoles = {};
-        shuffled.forEach((p, idx) => {
-          if (idx === 0) mafiaRoles[p.uid] = 'MAFIA';
-          else if (idx === 1) mafiaRoles[p.uid] = 'DOCTOR';
-          else if (idx === 2 && hasDetective) mafiaRoles[p.uid] = 'DETECTIVE';
-          else mafiaRoles[p.uid] = 'VILLAGER';
-        });
+        const roomPlayers = currentRoomData.players;
+        const hasDetective = roomPlayers.length >= 5;
+        const specialRoles = hasDetective ? ['MAFIA', 'DOCTOR', 'DETECTIVE'] : ['MAFIA', 'DOCTOR'];
+        const { mafiaRoles, mafiaRoleHistory } = assignFairMafiaRoles(
+          roomPlayers,
+          specialRoles,
+          currentRoomData.mafiaRoleHistory || {}
+        );
 
-        const alivePlayerIds = currentRoomData.players.map(p => p.uid);
-        const villagersCount = hasDetective ? (shuffled.length - 3) : (shuffled.length - 2);
+        const alivePlayerIds = roomPlayers.map(p => p.uid);
+        const villagersCount = roomPlayers.length - specialRoles.length;
         const rosterSummary = hasDetective
           ? `1 Mafia, 1 Doctor, 1 Detective, and ${villagersCount} Villagers`
           : `1 Mafia, 1 Doctor, and ${villagersCount} Villagers`;
@@ -5428,10 +5500,12 @@
           mafiaPhase: 'night',
           mafiaTurnNumber: 1,
           mafiaRoles,
+          mafiaRoleHistory,
           alivePlayerIds,
           nightKillTarget: null,
           nightSaveTarget: null,
           nightCheckTarget: null,
+          detectiveChecks: [],
           morningReport: '',
           votes: {}
         });
@@ -5594,13 +5668,11 @@
         return;
       }
 
-      const votes = { ...(currentRoomData.votes || {}) };
-      if (votes[currentUser.uid]) return;
+      if ((currentRoomData.votes || {})[currentUser.uid]) return;
 
       pendingVoteTargetUid = null;
-      votes[currentUser.uid] = targetUid;
       triggerHaptic([60]);
-      await saveRoomPatch({ votes });
+      await saveSingleVote(currentUser.uid, targetUid);
       showToast('Vote confirmed & locked in!', 'success');
     };
 
@@ -6686,12 +6758,13 @@
       } else if (myRole === 'DETECTIVE') {
         roleBanner.className = 'role-card keep-light-text cursor-pointer select-none w-full rounded-2xl px-4 py-3 shadow-lg transition-all';
         roleTitle.textContent = '🔍 YOU ARE THE DETECTIVE';
-        roleDesc.textContent = 'Investigate 1 alive player each night to secretly learn if they are MAFIA or INNOCENT!';
+        roleDesc.textContent = 'Investigate 1 alive player each night to secretly learn if they are Mafia or Innocent!';
       } else {
         roleBanner.className = 'role-card keep-light-text cursor-pointer select-none w-full rounded-2xl px-4 py-3 shadow-lg transition-all';
         roleTitle.textContent = '🧑‍🌾 INNOCENT VILLAGER';
         roleDesc.textContent = 'Watch closely during the morning discussion and vote out the Mafia!';
       }
+      renderDetectiveReport(data, myRole, phase, turnNum);
       applySecretPeekUI('mafia');
 
       const nightPanel = document.getElementById('mafia-night-panel');
@@ -6706,6 +6779,43 @@
         dayPanel.classList.remove('hidden');
         renderMafiaDayPhase(data, isHost, amIAlive, aliveIds);
       }
+    }
+
+    // Detective's investigation results for the whole match. Previous nights
+    // come from detectiveChecks (saved when each night resolves); tonight's
+    // check comes from nightCheckTarget until the night resolves.
+    function getDetectiveChecks(data, phase, turnNum) {
+      const checks = Array.isArray(data.detectiveChecks) ? [...data.detectiveChecks] : [];
+      if (phase === 'night' && data.nightCheckTarget && !checks.some(c => c.turn === turnNum)) {
+        checks.push({ turn: turnNum, targetUid: data.nightCheckTarget });
+      }
+      const seenTurns = new Set();
+      return checks.filter(c => {
+        if (seenTurns.has(c.turn)) return false;
+        seenTurns.add(c.turn);
+        return true;
+      });
+    }
+
+    function renderDetectiveReport(data, myRole, phase, turnNum) {
+      const box = document.getElementById('mafia-detective-result-box');
+      const textEl = document.getElementById('mafia-detective-result-text');
+      const checks = myRole === 'DETECTIVE' ? getDetectiveChecks(data, phase, turnNum) : [];
+      if (checks.length === 0) {
+        box.classList.add('hidden');
+        textEl.innerHTML = '';
+        return;
+      }
+      const roles = data.mafiaRoles || {};
+      box.classList.remove('hidden');
+      textEl.innerHTML = checks.map(c => {
+        const p = data.players.find(pl => pl.uid === c.targetUid);
+        const name = escapeHtml(p ? p.name : 'Target');
+        const verdict = roles[c.targetUid] === 'MAFIA'
+          ? `🚨 ${name} is <span class="text-rose-400 underline">🔫 MAFIA</span>`
+          : `✅ ${name} is <span class="text-emerald-300">😇 INNOCENT</span>`;
+        return `<div><span class="text-[10px] text-amber-300/80 mr-1">Night ${c.turn}:</span>${verdict}</div>`;
+      }).join('');
     }
 
     function renderMafiaNightPhase(data, isHost, myRole, amIAlive, aliveIds) {
@@ -6731,11 +6841,8 @@
       const actionSub = document.getElementById('mafia-night-action-sub');
       const targetsGrid = document.getElementById('mafia-night-targets-grid');
       const villagerWait = document.getElementById('mafia-night-villager-wait');
-      const detectiveResultBox = document.getElementById('mafia-detective-result-box');
-      const detectiveResultText = document.getElementById('mafia-detective-result-text');
 
       targetsGrid.innerHTML = '';
-      detectiveResultBox.classList.add('hidden');
 
       if (amIAlive && myRole === 'MAFIA') {
         villagerWait.classList.add('hidden');
@@ -6822,15 +6929,6 @@
           ? 'Investigation complete! Waiting for Mafia & Doctor to finish...'
           : 'Tap 1 alive player to inspect their secret alignment:';
 
-        if (data.nightCheckTarget) {
-          const checkedPlayer = data.players.find(p => p.uid === data.nightCheckTarget);
-          const checkedIsMafia = roles[data.nightCheckTarget] === 'MAFIA';
-          detectiveResultBox.classList.remove('hidden');
-          detectiveResultText.innerHTML = checkedIsMafia
-            ? `🚨 ${escapeHtml(checkedPlayer ? checkedPlayer.name : 'Target')} IS THE <span class="text-rose-400 underline">MAFIA</span>!`
-            : `✅ ${escapeHtml(checkedPlayer ? checkedPlayer.name : 'Target')} IS <span class="text-emerald-300">INNOCENT</span> (Not Mafia).`;
-        }
-
         data.players
           .filter(p => aliveIds.includes(p.uid) && p.uid !== currentUser.uid)
           .forEach(player => {
@@ -6886,21 +6984,27 @@
         await saveRoomPatch({ nightSaveTarget: targetUid });
         showToast('Doctor protection locked in!', 'success');
       } else if (actionType === 'CHECK' && !currentRoomData.nightCheckTarget) {
-        const roles = currentRoomData.mafiaRoles || {};
-        const targetPlayer = (currentRoomData.players || []).find(p => p.uid === targetUid);
-        const isTargetMafia = roles[targetUid] === 'MAFIA';
         await saveRoomPatch({ nightCheckTarget: targetUid });
-        showToast(
-          isTargetMafia
-            ? `🚨 ${targetPlayer ? targetPlayer.name : 'Target'} IS THE MAFIA!`
-            : `✅ ${targetPlayer ? targetPlayer.name : 'Target'} is INNOCENT.`,
-          isTargetMafia ? 'error' : 'success'
-        );
+        // Neutral toast: the result itself lives in the report box, which
+        // respects Hide/Peek, so it can't leak to someone looking at the screen.
+        showToast('🔍 Investigation complete — check your secret report.', 'info');
       }
     };
 
+    // Room updates arrive often (presence, chat, votes), and the host re-renders
+    // on each one. Without this guard a phase could be resolved more than once
+    // before Firestore confirms the change: duplicate news, double point awards.
+    let lastResolvedMafiaPhaseKey = null;
+    function claimMafiaPhaseResolution(data) {
+      const key = `${data.roomCode || currentRoomCode}_${data.round}_${data.mafiaTurnNumber || 1}_${data.mafiaPhase}`;
+      if (lastResolvedMafiaPhaseKey === key) return false;
+      lastResolvedMafiaPhaseKey = key;
+      return true;
+    }
+
     async function resolveMafiaNightPhase(data) {
       if (data.mafiaPhase !== 'night') return;
+      if (!claimMafiaPhaseResolution(data)) return;
       const killId = data.nightKillTarget;
       const saveId = data.nightSaveTarget;
       let aliveIds = [...(data.alivePlayerIds || [])];
@@ -6927,6 +7031,7 @@
         mafiaPhase: 'day',
         alivePlayerIds: aliveIds,
         morningReport,
+        detectiveChecks: getDetectiveChecks(data, 'night', data.mafiaTurnNumber || 1),
         votes: {}
       });
 
@@ -6990,6 +7095,7 @@
 
     async function resolveMafiaDayVote(data, aliveIds) {
       if (data.mafiaPhase !== 'day') return;
+      if (!claimMafiaPhaseResolution(data)) return;
       const votes = data.votes || {};
       const tally = {};
       aliveIds.forEach(uid => { tally[uid] = 0; });
@@ -7824,9 +7930,7 @@
         const bot = unvotedBots[0];
         const candidates = data.players.filter(p => p.uid !== bot.uid);
         const target = candidates[Math.floor(Math.random() * candidates.length)].uid;
-        await saveRoomPatch({
-          votes: { ...(currentRoomData.votes || {}), [bot.uid]: target }
-        });
+        await saveSingleVote(bot.uid, target);
       }, 1800);
     }
 
@@ -7919,9 +8023,7 @@
           ? blenderCand.uid
           : candidates[Math.floor(Math.random() * candidates.length)].uid;
 
-        await saveRoomPatch({
-          votes: { ...(currentRoomData.votes || {}), [bot.uid]: target }
-        });
+        await saveSingleVote(bot.uid, target);
       }, 1800);
     }
 
@@ -7961,9 +8063,7 @@
           createdAt: Date.now()
         });
 
-        await saveRoomPatch({
-          votes: { ...(currentRoomData.votes || {}), [bot.uid]: target }
-        });
+        await saveSingleVote(bot.uid, target);
       }, 2200);
     }
 
@@ -8032,9 +8132,7 @@
           createdAt: Date.now()
         });
 
-        await saveRoomPatch({
-          votes: { ...(currentRoomData.votes || {}), [bot.uid]: target }
-        });
+        await saveSingleVote(bot.uid, target);
       }, 2200);
     }
 
