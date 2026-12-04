@@ -683,6 +683,9 @@
   <!-- Main Content Container -->
   <main class="flex-1 w-full max-w-2xl mx-auto px-3.5 py-3 flex flex-col">
 
+    <!-- Winning Target Bar (visible in lobby, in-game and results) -->
+    <div id="match-target-bar" class="hidden mb-2.5"></div>
+
     <!-- ===================================================================== -->
     <!-- VIEW 1: CLEAN SPACEFUL HOME SCREEN (SWIPE CAROUSEL + 3 BOTTOM TABS)   -->
     <!-- ===================================================================== -->
@@ -920,10 +923,6 @@
           <span class="text-xs font-extrabold uppercase tracking-wider text-amber-300 flex items-center gap-1.5">
             <span>🏆</span> Live Lobby Scoreboard
           </span>
-          <button id="btn-reset-scores" type="button" onclick="window.resetLobbyScores()"
-            class="hidden text-[10px] font-extrabold text-slate-400 hover:text-rose-300 underline">
-            Reset Points
-          </button>
         </div>
         <div id="lobby-scoreboard-list" class="grid grid-cols-2 sm:grid-cols-3 gap-2"></div>
       </div>
@@ -1173,6 +1172,16 @@
             </div>
             <p id="mafia-days-hint" class="text-[10px] text-slate-400 text-center leading-snug"></p>
           </div>
+          <div class="pt-1.5 border-t border-rose-500/20 space-y-1.5">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-300">💉 When the Doctor Saves Someone</span>
+            <div class="grid grid-cols-2 gap-1.5">
+              <button type="button" onclick="window.updateLobbySettings({ mafiaHideSavedName: false })" data-hide-saved="0"
+                class="mafia-saved-btn min-h-[40px] rounded-xl border text-xs font-extrabold transition">📢 Show name</button>
+              <button type="button" onclick="window.updateLobbySettings({ mafiaHideSavedName: true })" data-hide-saved="1"
+                class="mafia-saved-btn min-h-[40px] rounded-xl border text-xs font-extrabold transition">🤫 Hide name</button>
+            </div>
+            <p id="mafia-saved-hint" class="text-[10px] text-slate-400 text-center leading-snug"></p>
+          </div>
         </div>
 
         <!-- GUESS THE NAME RULES CARD -->
@@ -1316,6 +1325,7 @@
         </div>
         <div id="mafia-live-roster" class="flex items-center gap-1.5 overflow-x-auto no-scrollbar"></div>
       </div>
+
 
       <!-- Collapsible Peek-to-Reveal Mafia Role Card -->
       <div id="mafia-role-banner" onclick="window.toggleSecretPeek('mafia')"
@@ -2712,6 +2722,10 @@
     let pendingGuessWinnerUid = null;
     let pendingForceEndVote = false;
     let pendingKickPlayerUid = null;
+    let pendingResetPoints = false;
+    // Tracks who is already at/above the winning target, so the "reached"
+    // notification fires only once per player (until points or target change).
+    let winTargetTracker = { roomCode: null, reached: new Set() };
 
     // Draw To Find Canvas, "Now Draw" Unlock & 45s Timer States
     let isDrawingStroke = false;
@@ -3871,12 +3885,240 @@
       }
     }
 
+    // =========================================================================
+    // WINNING TARGET & POINT RESET (HOST CONTROLS)
+    // =========================================================================
+    const MAX_WINNING_TARGET = 9999;
+
+    function getWinningTarget(data) {
+      return Math.max(0, Math.floor(Number(data && data.winningPoints) || 0));
+    }
+
+    window.changeWinningTarget = async function (delta) {
+      if (!currentRoomData || currentRoomData.hostId !== currentUser.uid) return;
+      const next = Math.max(0, Math.min(MAX_WINNING_TARGET, getWinningTarget(currentRoomData) + delta));
+      await saveRoomPatch({ winningPoints: next });
+    };
+
+    window.setWinningTarget = async function (value) {
+      if (!currentRoomData || currentRoomData.hostId !== currentUser.uid) return;
+      const next = Math.max(0, Math.min(MAX_WINNING_TARGET, Math.floor(Number(value) || 0)));
+      await saveRoomPatch({ winningPoints: next });
+    };
+
+    // Host types any number in the box and presses Set (or Enter).
+    window.applyCustomWinningTarget = async function () {
+      const input = document.getElementById('win-target-input');
+      if (!input) return;
+      const raw = input.value.trim();
+      const value = Math.floor(Number(raw));
+      if (!raw || !Number.isFinite(value) || value < 1 || value > MAX_WINNING_TARGET) {
+        showToast(`Enter a winning point between 1 and ${MAX_WINNING_TARGET}.`, 'warning');
+        return;
+      }
+      input.value = '';
+      input.blur();
+      await window.setWinningTarget(value);
+      showToast(`🎯 Winning point set to ${value} pts`, 'info');
+    };
+
+    window.requestResetPoints = function () {
+      if (!currentRoomData || currentRoomData.hostId !== currentUser.uid) return;
+      pendingResetPoints = true;
+      renderMatchTargetBar(currentRoomData, true);
+    };
+
+    window.cancelResetPoints = function () {
+      pendingResetPoints = false;
+      if (currentRoomData) renderMatchTargetBar(currentRoomData, currentRoomData.hostId === currentUser.uid);
+    };
+
+    // Resets every player's points to 0 and, if a round is running, sends
+    // everyone back to the lobby so the match starts fresh in the same room.
     window.resetLobbyScores = async function () {
       if (!currentRoomData || currentRoomData.hostId !== currentUser.uid) return;
+      pendingResetPoints = false;
+      pendingVoteTargetUid = null;
+      pendingGuessWinnerUid = null;
+      pendingForceEndVote = false;
+      pendingKickPlayerUid = null;
       const resetPlayers = (currentRoomData.players || []).map(p => ({ ...p, score: 0 }));
-      await saveRoomPatch({ players: resetPlayers, mafiaRoleHistory: {} });
-      showToast('Lobby scoreboard reset to 0 pts!', 'info');
+      const wasInGame = currentRoomData.status !== 'lobby';
+      // Clearing the target lets the host choose a new one (or none) for the next match.
+      await saveRoomPatch({ players: resetPlayers, status: 'lobby', winningPoints: 0 });
+      await appendChatMessage({
+        round: currentRoomData.round || 0,
+        senderId: 'SYSTEM',
+        senderName: 'Game Master',
+        text: '🔄 The host reset all points to 0 and cleared the winning point. The match starts again from the beginning!',
+        createdAt: Date.now()
+      });
+      showToast(wasInGame ? '🔄 Points reset — back to the lobby for a fresh start!' : '🔄 All points reset to 0!', 'info');
     };
+
+    // Shows a notification to everyone the first time a player reaches the
+    // winning target. The game never ends on its own — the host decides.
+    function checkWinningTargetReached(data) {
+      const target = getWinningTarget(data);
+      const players = data.players || [];
+      const reachedNow = new Set(target > 0 ? players.filter(p => (p.score || 0) >= target).map(p => p.uid) : []);
+
+      if (winTargetTracker.roomCode !== data.roomCode) {
+        winTargetTracker = { roomCode: data.roomCode, reached: reachedNow };
+        return;
+      }
+      const newlyReached = players.filter(p => reachedNow.has(p.uid) && !winTargetTracker.reached.has(p.uid));
+      winTargetTracker.reached = reachedNow;
+      if (newlyReached.length === 0) return;
+
+      const names = newlyReached.map(p => p.name).join(' & ');
+      const isHost = data.hostId === currentUser.uid;
+      showToast(
+        `🏆 ${names} reached the winning point (${target} pts)! ${isHost ? 'You decide: extend or reset.' : 'Waiting for the host to decide.'}`,
+        'success'
+      );
+      playSoundEffect('reveal');
+    }
+
+    // Host-only: whether the target editor panel is expanded. Kept collapsed
+    // by default so the bar takes a single slim line on mobile during games.
+    let targetEditorOpen = false;
+
+    window.toggleTargetEditor = function () {
+      targetEditorOpen = !targetEditorOpen;
+      pendingResetPoints = false;
+      if (currentRoomData) renderMatchTargetBar(currentRoomData, currentRoomData.hostId === currentUser.uid);
+    };
+
+    function renderMatchTargetBar(data, isHost) {
+      const bar = document.getElementById('match-target-bar');
+      if (!bar) return;
+      bar.classList.remove('hidden');
+      if (!isHost) targetEditorOpen = false;
+
+      const target = getWinningTarget(data);
+      const players = [...(data.players || [])].sort((a, b) => (b.score || 0) - (a.score || 0));
+      const leader = players[0];
+      const topScore = leader ? (leader.score || 0) : 0;
+      const reached = target > 0 ? players.filter(p => (p.score || 0) >= target) : [];
+
+      // Mobile-friendly sizing: every tappable control is at least 40px tall.
+      const btnBase = 'min-h-[40px] rounded-xl text-sm font-extrabold transition active:scale-95 select-none';
+
+      const stepBtn = (label, delta) => `
+        <button type="button" onclick="window.changeWinningTarget(${delta})"
+          class="${btnBase} bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100">${label}</button>`;
+
+      // font-size 16px on the input stops iPhones from zooming in on focus.
+      const customInput = `
+        <div class="flex items-stretch gap-1.5">
+          <input id="win-target-input" type="number" inputmode="numeric" pattern="[0-9]*" min="1" max="${MAX_WINNING_TARGET}" step="1"
+            placeholder="Type any number"
+            onkeydown="if(event.key==='Enter'){event.preventDefault();window.applyCustomWinningTarget();}"
+            class="flex-1 min-w-0 min-h-[40px] px-3 rounded-xl bg-slate-950 border border-slate-700 focus:border-amber-400 outline-none text-base font-extrabold text-white placeholder:text-slate-500 placeholder:font-semibold" />
+          <button type="button" onclick="window.applyCustomWinningTarget()"
+            class="${btnBase} px-5 bg-amber-400 hover:bg-amber-300 text-slate-950">Set</button>
+        </div>`;
+
+      let editorPanel = '';
+      if (isHost && targetEditorOpen) {
+        const quick = target > 0
+          ? `<div class="grid grid-cols-4 gap-1.5">
+               ${stepBtn('−5', -5)}${stepBtn('−1', -1)}${stepBtn('+1', 1)}${stepBtn('+5', 5)}
+             </div>`
+          : `<div class="grid grid-cols-4 gap-1.5">
+               ${[10, 20, 30, 50].map(v => `
+                 <button type="button" onclick="window.setWinningTarget(${v})"
+                   class="${btnBase} bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200">${v}</button>`).join('')}
+             </div>`;
+        editorPanel = `
+          <div class="mt-2 pt-2 border-t border-slate-800 space-y-2">
+            <div class="text-[11px] font-bold text-slate-400">
+              ${target > 0 ? 'Adjust the winning point, or type a new one:' : 'Optional — pick a winning point, or type any number:'}
+            </div>
+            ${quick}
+            ${customInput}
+            ${target > 0 ? `
+              <button type="button" onclick="window.setWinningTarget(0)"
+                class="w-full min-h-[36px] rounded-xl text-xs font-bold text-slate-400 hover:text-slate-200 bg-slate-950/60 border border-slate-800 transition active:scale-95">
+                Remove winning point (free play)
+              </button>` : ''}
+          </div>`;
+      }
+
+      // The bar is redrawn on every room update: keep whatever the host is
+      // typing in the custom box (value and focus) across redraws.
+      const oldInput = document.getElementById('win-target-input');
+      const typed = oldInput ? oldInput.value : '';
+      const hadFocus = oldInput && document.activeElement === oldInput;
+
+      const resetConfirm = isHost && pendingResetPoints ? `
+        <div class="mt-2 p-2.5 rounded-xl bg-rose-500/15 border border-rose-400 space-y-2">
+          <div class="text-xs font-extrabold text-rose-100 leading-snug">
+            Reset everyone's points to 0 and clear the winning point?${data.status !== 'lobby' ? ' The current game will stop and everyone goes back to the lobby.' : ''}
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <button type="button" onclick="window.cancelResetPoints()"
+              class="${btnBase} bg-slate-800 text-slate-200 border border-slate-700">Cancel</button>
+            <button type="button" onclick="window.resetLobbyScores()"
+              class="keep-light-text ${btnBase} bg-rose-600 hover:bg-rose-500 text-white">Yes, Reset</button>
+          </div>
+        </div>` : '';
+
+      let reachedBanner = '';
+      if (reached.length > 0) {
+        const list = reached.map(p => `${escapeHtml(p.name)} (${p.score || 0})`).join(', ');
+        const isTie = reached.length > 1 && (reached[0].score || 0) === (reached[1].score || 0);
+        reachedBanner = `
+          <div class="mt-2 p-2.5 rounded-xl bg-amber-400/15 border border-amber-300/60 space-y-2">
+            <div class="text-xs font-extrabold text-amber-100 leading-snug break-words">
+              🏆 ${list} ${reached.length > 1 ? 'have' : 'has'} reached the winning point!${isTie ? ' It is a tie!' : ''}
+            </div>
+            ${isHost
+              ? `<button type="button" onclick="window.changeWinningTarget(5)"
+                   class="w-full ${btnBase} bg-amber-400 hover:bg-amber-300 text-slate-950">➕ Extend winning point by 5</button>`
+              : `<div class="text-[11px] font-semibold text-amber-200/80">Waiting for the host to extend or reset…</div>`}
+          </div>`;
+      }
+
+      const hostButtons = isHost ? `
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button type="button" onclick="window.toggleTargetEditor()"
+            class="min-h-[36px] px-2.5 rounded-xl border text-xs font-extrabold transition active:scale-95 ${
+              targetEditorOpen
+                ? 'bg-amber-400 border-amber-300 text-slate-950'
+                : 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+            }">${targetEditorOpen ? 'Done' : (target > 0 ? '✏️ Change' : '🎯 Set')}</button>
+          <button type="button" onclick="${pendingResetPoints ? 'window.cancelResetPoints()' : 'window.requestResetPoints()'}" aria-label="Reset points"
+            class="min-h-[36px] px-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-xs font-extrabold text-rose-300 transition active:scale-95">🔄 Reset</button>
+        </div>` : '';
+
+      bar.innerHTML = `
+        <div class="rounded-2xl bg-gradient-to-r from-amber-950/40 via-slate-900/95 to-slate-900/95 border border-amber-500/30 px-3 py-2 shadow-lg">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="text-lg shrink-0">🎯</span>
+              <div class="min-w-0">
+                <div class="text-[10px] font-extrabold uppercase tracking-wider text-amber-300 leading-tight">Winning Point</div>
+                <div class="font-display text-sm font-extrabold text-white truncate leading-tight">
+                  ${target > 0 ? `${target} pts` : '<span class="text-slate-400 font-semibold">Free play</span>'}
+                </div>
+                ${target > 0 && leader ? `<div class="text-[11px] font-semibold text-slate-400 truncate leading-tight">👑 ${topScore} pts • ${escapeHtml(leader.name)}</div>` : ''}
+              </div>
+            </div>
+            ${hostButtons}
+          </div>
+          ${resetConfirm}
+          ${editorPanel}
+          ${reachedBanner}
+        </div>`;
+
+      const newInput = document.getElementById('win-target-input');
+      if (newInput) {
+        newInput.value = typed;
+        if (hadFocus) newInput.focus();
+      }
+    }
 
     window.selectPendingKick = function (targetUid) {
       if (!currentRoomData || currentRoomData.hostId !== currentUser.uid) return;
@@ -4143,6 +4385,8 @@
       const profileControls = document.getElementById('header-profile-controls');
       if (viewId === 'view-landing') {
         headerControls.classList.add('hidden');
+        document.getElementById('match-target-bar').classList.add('hidden');
+        pendingResetPoints = false;
         if (userProfile) profileControls.classList.remove('hidden');
         document.getElementById('header-title').textContent = 'ODD ONE MAFIA';
         document.getElementById('header-subtitle').textContent = '6 Party Games • Public Lobbies & Voice';
@@ -4415,9 +4659,11 @@
           status: 'lobby',
           round: 0,
           maxPlayers: landingMaxPlayers,
+          winningPoints: 0,
           players: [initialPlayer],
           imposterKnows: true,
           mafiaMaxDays: 0,
+          mafiaHideSavedName: false,
           crossServerMode: false,
           selectedPack: 'ALL',
           category: '',
@@ -4680,6 +4926,12 @@
         showToast('Only the room host can change settings.', 'warning');
         return;
       }
+      // The Doctor-save report style is locked once a match starts, so the
+      // host can't flip it mid-game to learn or hide who was saved.
+      if ('mafiaHideSavedName' in partialSettings && currentRoomData.status !== 'lobby') {
+        showToast('This setting can only be changed in the lobby before the game starts.', 'warning');
+        return;
+      }
       await saveRoomPatch(partialSettings);
     };
 
@@ -4841,6 +5093,10 @@
         document.getElementById('header-subtitle').textContent = `${maxPlayers}-Player Party Game`;
         document.getElementById('header-logo-badge').textContent = '?';
       }
+
+      checkWinningTargetReached(data);
+      if (!isHost) pendingResetPoints = false;
+      renderMatchTargetBar(data, isHost);
 
       if (data.status === 'lobby') {
         if (botActionTimeout) clearTimeout(botActionTimeout);
@@ -5028,9 +5284,6 @@
       }
 
       const lobbyScoreList = document.getElementById('lobby-scoreboard-list');
-      const resetScoresBtn = document.getElementById('btn-reset-scores');
-      if (isHost) resetScoresBtn.classList.remove('hidden');
-      else resetScoresBtn.classList.add('hidden');
 
       lobbyScoreList.innerHTML = '';
       const sortedLobbyPlayers = [...data.players].sort((a, b) => (b.score || 0) - (a.score || 0));
@@ -5145,6 +5398,20 @@
         document.getElementById('mafia-days-hint').textContent = mafiaMaxDays > 0
           ? `If the Mafia is still alive after Day ${mafiaMaxDays}'s vote, the Mafia wins!`
           : 'The game continues until the Mafia is caught or outnumbers the village.';
+
+        const hideSaved = Boolean(data.mafiaHideSavedName);
+        document.querySelectorAll('.mafia-saved-btn').forEach(btn => {
+          btn.disabled = !isHost;
+          const isActive = (btn.getAttribute('data-hide-saved') === '1') === hideSaved;
+          btn.className = `mafia-saved-btn min-h-[40px] rounded-xl border text-xs font-extrabold transition active:scale-95 ${
+            isActive
+              ? 'border-rose-400 bg-rose-500/20 text-rose-200'
+              : 'border-slate-800 bg-slate-950/60 text-slate-400'
+          }`;
+        });
+        document.getElementById('mafia-saved-hint').textContent = hideSaved
+          ? '"Mafia attacked an innocent, but the Doctor saved them." — the saved player stays secret.'
+          : '"Mafia attacked Player A, but the Doctor saved them." — the saved player is named.';
 
         document.getElementById('mafia-role-summary-pill').textContent = `${maxPlayers} Players Total`;
         document.getElementById('mafia-villager-count-text').textContent = `${villagersCount} Villager${villagersCount === 1 ? '' : 's'}`;
@@ -5347,56 +5614,31 @@
     // =========================================================================
     // 22. START NEW ROUND (ALL 6 GAMES + 5-6P DETECTIVE IN MAFIA)
     // =========================================================================
-    // Fair, history-weighted Mafia role draw.
-    // The room remembers how often each player has had each special role.
-    // For every role, players who have had it fewer times than the others
-    // get a much higher chance: each match behind the lowest count makes a
-    // player 4x more likely. It stays random, but over many matches everyone
-    // ends up with roughly the same share of Mafia, Doctor and Detective.
-    const MAFIA_SPECIAL_ROLES = ['MAFIA', 'DOCTOR', 'DETECTIVE'];
-    const ROLE_CATCHUP_FACTOR = 4;
+    // Pure random Mafia role draw: build a deck with exactly the roles this
+    // match needs (special roles + Villagers), shuffle it with an unbiased
+    // Fisher-Yates shuffle, and deal one card per player. Every player has the
+    // same chance of every role, and past matches have no influence at all.
 
-    function assignFairMafiaRoles(players, specialRoles, previousHistory) {
-      const history = {};
-      players.forEach(p => {
-        if (previousHistory[p.uid]) history[p.uid] = { ...previousHistory[p.uid] };
-      });
+    // Unbiased random integer in [0, max) from the browser's secure RNG.
+    // Values in the uneven leftover zone at the top of the 32-bit range are
+    // re-rolled (rejection sampling), so every result is exactly equally likely.
+    function secureRandomInt(max) {
+      const limit = Math.floor(0x100000000 / max) * max;
+      const buf = new Uint32Array(1);
+      do { crypto.getRandomValues(buf); } while (buf[0] >= limit);
+      return buf[0] % max;
+    }
 
-      // Players who joined since the last match start at the room's current
-      // minimum for each role, so they are neither behind nor ahead.
-      const known = players.filter(p => history[p.uid]);
-      players.forEach(p => {
-        if (history[p.uid]) return;
-        const fresh = {};
-        MAFIA_SPECIAL_ROLES.forEach(role => {
-          fresh[role] = known.length
-            ? Math.min(...known.map(k => Number(history[k.uid][role]) || 0))
-            : 0;
-        });
-        history[p.uid] = fresh;
-      });
-
+    function assignMafiaRoles(players, specialRoles) {
+      const deck = [...specialRoles];
+      while (deck.length < players.length) deck.push('VILLAGER');
+      for (let i = deck.length - 1; i > 0; i--) {
+        const j = secureRandomInt(i + 1);
+        [deck[i], deck[j]] = [deck[j], deck[i]];
+      }
       const mafiaRoles = {};
-      let pool = [...players];
-      specialRoles.forEach(role => {
-        const counts = pool.map(p => Number(history[p.uid][role]) || 0);
-        const minCount = Math.min(...counts);
-        const weights = counts.map(c => Math.pow(ROLE_CATCHUP_FACTOR, minCount - c));
-        const total = weights.reduce((a, b) => a + b, 0);
-        let r = Math.random() * total;
-        let pickIdx = pool.length - 1;
-        for (let i = 0; i < pool.length; i++) {
-          r -= weights[i];
-          if (r < 0) { pickIdx = i; break; }
-        }
-        const picked = pool[pickIdx];
-        mafiaRoles[picked.uid] = role;
-        history[picked.uid][role] = (Number(history[picked.uid][role]) || 0) + 1;
-        pool = pool.filter((_, i) => i !== pickIdx);
-      });
-      pool.forEach(p => { mafiaRoles[p.uid] = 'VILLAGER'; });
-
-      return { mafiaRoles, mafiaRoleHistory: history };
+      players.forEach((p, i) => { mafiaRoles[p.uid] = deck[i]; });
+      return mafiaRoles;
     }
 
     window.startNewRound = async function () {
@@ -5482,11 +5724,7 @@
         const roomPlayers = currentRoomData.players;
         const hasDetective = roomPlayers.length >= 5;
         const specialRoles = hasDetective ? ['MAFIA', 'DOCTOR', 'DETECTIVE'] : ['MAFIA', 'DOCTOR'];
-        const { mafiaRoles, mafiaRoleHistory } = assignFairMafiaRoles(
-          roomPlayers,
-          specialRoles,
-          currentRoomData.mafiaRoleHistory || {}
-        );
+        const mafiaRoles = assignMafiaRoles(roomPlayers, specialRoles);
 
         const alivePlayerIds = roomPlayers.map(p => p.uid);
         const villagersCount = roomPlayers.length - specialRoles.length;
@@ -5500,7 +5738,6 @@
           mafiaPhase: 'night',
           mafiaTurnNumber: 1,
           mafiaRoles,
-          mafiaRoleHistory,
           alivePlayerIds,
           nightKillTarget: null,
           nightSaveTarget: null,
@@ -7012,13 +7249,14 @@
 
       if (killId && killId === saveId) {
         const savedPlayer = data.players.find(p => p.uid === saveId);
-        morningReport = `Miracle at dawn! The Mafia attacked ${savedPlayer ? savedPlayer.name : 'someone'}, but the Doctor saved their life! Nobody died tonight.`;
+        const savedName = data.mafiaHideSavedName ? 'an innocent' : (savedPlayer ? savedPlayer.name : 'an innocent');
+        morningReport = `💉 Mafia attacked ${savedName}, but the Doctor saved them.`;
       } else if (killId) {
         aliveIds = aliveIds.filter(id => id !== killId);
         const victim = data.players.find(p => p.uid === killId);
-        morningReport = `Tragedy at dawn! ${victim ? victim.name : 'A villager'} was eliminated by the Mafia overnight!`;
+        morningReport = `💀 ${victim ? victim.name : 'A villager'} was killed by the Mafia.`;
       } else {
-        morningReport = 'Dawn breaks quietly. Nobody was eliminated overnight.';
+        morningReport = '🌙 Nobody was killed last night.';
       }
 
       const winCheck = evaluateMafiaVictory(data, aliveIds);
@@ -7039,7 +7277,7 @@
         round: data.round,
         senderId: 'SYSTEM',
         senderName: 'Morning News',
-        text: `☀️ Day ${data.mafiaTurnNumber || 1}: ${morningReport} Discuss freely and switch to Vote Mafia when ready!`,
+        text: `☀️ Day ${data.mafiaTurnNumber || 1}: ${morningReport}`,
         createdAt: Date.now()
       });
     }
@@ -7114,7 +7352,7 @@
       let voteSummary = '';
 
       if (isTie) {
-        voteSummary = 'The village vote ended in a tie! Nobody was eliminated today.';
+        voteSummary = 'Vote tied. Nobody was voted out.';
       } else {
         const banishedUid = topSuspects[0];
         nextAliveIds = nextAliveIds.filter(uid => uid !== banishedUid);
@@ -7127,7 +7365,7 @@
             : banishedRole === 'DETECTIVE'
               ? 'the Detective 🔍'
               : 'an Innocent Villager 🧑‍🌾';
-        voteSummary = `The village voted out ${banishedPlayer ? banishedPlayer.name : 'a player'} — they were ${roleLabel}!`;
+        voteSummary = `${banishedPlayer ? banishedPlayer.name : 'A player'} was voted out — they were ${roleLabel}.`;
       }
 
       const winCheck = evaluateMafiaVictory(data, nextAliveIds);
@@ -7162,7 +7400,7 @@
         round: data.round,
         senderId: 'SYSTEM',
         senderName: 'Narrator',
-        text: `⚖️ ${voteSummary} Night ${nextTurn} falls over the village...`,
+        text: `⚖️ ${voteSummary} 🌙 Night ${nextTurn} begins.`,
         createdAt: Date.now()
       });
     }
