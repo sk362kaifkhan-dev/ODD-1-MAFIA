@@ -1358,6 +1358,8 @@
             🙈 Hide
           </span>
         </div>
+        <!-- Mafia-only: partner name shown big and clear -->
+        <div id="mafia-partner-line" class="hidden mt-2 px-3 py-2 rounded-xl bg-black/35 border border-white/25"></div>
         <p id="mafia-role-desc" class="text-[11px] text-slate-200 mt-1.5 leading-snug border-t border-white/15 pt-1.5">
           Survive the night, discuss clues in the morning, and vote out the Mafia!
         </p>
@@ -2998,6 +3000,12 @@
         const victimTextEl = document.getElementById('mafia-victim-role-text');
         if (victimBoxEl && victimTextEl) {
           victimBoxEl.classList.toggle('hidden', !isVisible || victimTextEl.textContent === '');
+        }
+        // The partner line follows Hide/Peek too, so nobody glancing at the
+        // screen can read the Mafia team.
+        const partnerEl = document.getElementById('mafia-partner-line');
+        if (partnerEl) {
+          partnerEl.classList.toggle('hidden', !isVisible || partnerEl.innerHTML.trim() === '');
         }
         if (isVisible) {
           titleEl.classList.remove('blur-md', 'opacity-40');
@@ -5669,31 +5677,60 @@
     // =========================================================================
     // 22. START NEW ROUND (ALL 6 GAMES + 5-6P DETECTIVE IN MAFIA)
     // =========================================================================
-    // Pure random Mafia role draw: build a deck with exactly the roles this
-    // match needs (special roles + Villagers), shuffle it with an unbiased
-    // Fisher-Yates shuffle, and deal one card per player. Every player has the
-    // same chance of every role, and past matches have no influence at all.
+    // Mafia role draw: random, but with a softened repeat chance.
+    // Every possible way of handing out this match's roles is listed and given
+    // a weight. A player getting the SAME role as last round (Mafia, Doctor,
+    // Detective or Villager) halves that arrangement's weight. One arrangement
+    // is then picked at random by weight. Repeats stay possible, so nobody can
+    // be ruled out, but long streaks of the same role become much rarer.
+    // Works with any number of Mafia: duplicate role cards are fine.
+    const ROLE_REPEAT_FACTOR = 0.5;
 
-    // Unbiased random integer in [0, max) from the browser's secure RNG.
-    // Values in the uneven leftover zone at the top of the 32-bit range are
-    // re-rolled (rejection sampling), so every result is exactly equally likely.
-    function secureRandomInt(max) {
-      const limit = Math.floor(0x100000000 / max) * max;
-      const buf = new Uint32Array(1);
-      do { crypto.getRandomValues(buf); } while (buf[0] >= limit);
-      return buf[0] % max;
+    // Unbiased random number in [0, 1) with 53 bits of precision.
+    function secureRandomFloat() {
+      const buf = new Uint32Array(2);
+      crypto.getRandomValues(buf);
+      return ((buf[0] >>> 5) * 67108864 + (buf[1] >>> 6)) / 9007199254740992;
     }
 
-    function assignMafiaRoles(players, specialRoles) {
-      const deck = [...specialRoles];
-      while (deck.length < players.length) deck.push('VILLAGER');
-      for (let i = deck.length - 1; i > 0; i--) {
-        const j = secureRandomInt(i + 1);
-        [deck[i], deck[j]] = [deck[j], deck[i]];
+    // previousRoles: { uid: role } from the last Mafia round (may be empty).
+    function assignMafiaRoles(players, specialRoles, previousRoles = {}) {
+      const uids = players.map(p => p.uid);
+      const weightFor = (uid, role) =>
+        previousRoles[uid] === role ? ROLE_REPEAT_FACTOR : 1;
+
+      // List every arrangement: each special role card goes to a different
+      // player, everyone else is a Villager. At 10 players with 4 role cards
+      // this is 5,040 arrangements — still instant.
+      const arrangements = [];
+      const build = (roleIdx, taken) => {
+        if (roleIdx === specialRoles.length) {
+          const roles = {};
+          let weight = 1;
+          uids.forEach(uid => {
+            const role = taken.has(uid) ? taken.get(uid) : 'VILLAGER';
+            roles[uid] = role;
+            weight *= weightFor(uid, role);
+          });
+          arrangements.push({ roles, weight });
+          return;
+        }
+        uids.forEach(uid => {
+          if (taken.has(uid)) return;
+          taken.set(uid, specialRoles[roleIdx]);
+          build(roleIdx + 1, taken);
+          taken.delete(uid);
+        });
+      };
+      build(0, new Map());
+
+      const total = arrangements.reduce((sum, a) => sum + a.weight, 0);
+      let r = secureRandomFloat() * total;
+      for (const a of arrangements) {
+        r -= a.weight;
+        if (r < 0) return a.roles;
       }
-      const mafiaRoles = {};
-      players.forEach((p, i) => { mafiaRoles[p.uid] = deck[i]; });
-      return mafiaRoles;
+      return arrangements[arrangements.length - 1].roles;
     }
 
     window.startNewRound = async function () {
@@ -5780,7 +5817,8 @@
         const hasDetective = roomPlayers.length >= 5;
         const mafiaCount = mafiaCountForRoom(currentRoomData, roomPlayers.length);
         const specialRoles = [...Array(mafiaCount).fill('MAFIA'), 'DOCTOR', ...(hasDetective ? ['DETECTIVE'] : [])];
-        const mafiaRoles = assignMafiaRoles(roomPlayers, specialRoles);
+        // Roles from the last Mafia round (still stored on the room) soften repeats.
+        const mafiaRoles = assignMafiaRoles(roomPlayers, specialRoles, currentRoomData.mafiaRoles || {});
 
         const alivePlayerIds = roomPlayers.map(p => p.uid);
         const villagersCount = roomPlayers.length - specialRoles.length;
@@ -7041,12 +7079,23 @@
       if (amIAlive) elimBadge.classList.add('hidden');
       else elimBadge.classList.remove('hidden');
 
+      const partnerLine = document.getElementById('mafia-partner-line');
+      partnerLine.innerHTML = '';
       if (myRole === 'MAFIA') {
         roleBanner.className = 'role-card keep-light-text cursor-pointer select-none w-full rounded-2xl px-4 py-3 shadow-lg transition-all';
         roleTitle.textContent = '🔫 YOU ARE THE MAFIA';
-        const mafiaMates = (data.players || []).filter(pl => (data.mafiaRoles || {})[pl.uid] === 'MAFIA' && pl.uid !== currentUser.uid).map(pl => pl.name);
-        roleDesc.textContent = 'Eliminate a player each night and blend into the morning chat so you are not voted out!'
-          + (mafiaMates.length ? ` Your fellow Mafia: ${mafiaMates.join(', ')}.` : '');
+        roleDesc.textContent = 'Kill one player each night. Act innocent in the day chat.';
+        const mafiaMates = (data.players || []).filter(pl => roles[pl.uid] === 'MAFIA' && pl.uid !== currentUser.uid);
+        if (mafiaMates.length) {
+          partnerLine.innerHTML = `
+            <div class="text-[10px] font-extrabold uppercase tracking-wider text-white/70">🤝 Your Mafia partner${mafiaMates.length > 1 ? 's' : ''}</div>
+            <div class="flex flex-wrap gap-x-3 gap-y-0.5 mt-0.5">
+              ${mafiaMates.map(pl => {
+                const alive = aliveIds.includes(pl.uid);
+                return `<span class="font-display text-base sm:text-lg font-extrabold ${alive ? 'text-white' : 'text-white/50 line-through'}">${escapeHtml(pl.name)}${alive ? '' : ' 💀'}</span>`;
+              }).join('')}
+            </div>`;
+        }
       } else if (myRole === 'DOCTOR') {
         roleBanner.className = 'role-card keep-light-text cursor-pointer select-none w-full rounded-2xl px-4 py-3 shadow-lg transition-all';
         roleTitle.textContent = '🩺 YOU ARE THE DOCTOR';
@@ -7114,6 +7163,32 @@
       }).join('');
     }
 
+    // Shuffles a picker's player list so nobody (e.g. the host, who joined
+    // first) always sits at the top. The order is different for every viewer
+    // and for every night/day, but stays the same while that phase lasts, so
+    // buttons don't jump around when the screen refreshes.
+    function shufflePickerOrder(players, data) {
+      const seedBase = [
+        data.roomCode || '', data.round || 0, data.mafiaTurnNumber || 1,
+        data.mafiaPhase || 'night', currentUser.uid
+      ].join('|');
+      const hash = (str) => {           // cyrb53: fast, well-mixed string hash
+        let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+        for (let i = 0; i < str.length; i++) {
+          const ch = str.charCodeAt(i);
+          h1 = Math.imul(h1 ^ ch, 2654435761);
+          h2 = Math.imul(h2 ^ ch, 1597334677);
+        }
+        h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+        h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+        return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+      };
+      return players
+        .map(p => ({ p, key: hash(`${seedBase}|${p.uid}`) }))
+        .sort((a, b) => a.key - b.key)
+        .map(x => x.p);
+    }
+
     function renderMafiaNightPhase(data, isHost, myRole, amIAlive, aliveIds) {
       const roles = data.mafiaRoles || {};
       const doctorUid = Object.keys(roles).find(uid => roles[uid] === 'DOCTOR');
@@ -7155,13 +7230,18 @@
       if (amIAlive && myRole === 'MAFIA') {
         villagerWait.classList.add('hidden');
         targetsGrid.classList.remove('hidden');
-        actionTitle.textContent = '🔫 Mafia Night Action — Choose Victim';
-        actionSub.textContent = killChosen
-          ? 'Target locked in! Waiting for the remaining night roles...'
-          : 'Select an alive player to eliminate tonight:';
+        actionTitle.textContent = '🔫 Mafia — Pick who to kill';
+        const killer = killChosen && data.nightKillerUid && data.nightKillerUid !== currentUser.uid
+          ? data.players.find(p => p.uid === data.nightKillerUid)
+          : null;
+        actionSub.textContent = !killChosen
+          ? 'Tap one player to kill tonight.'
+          : killer
+            ? `🤝 ${killer.name} chose the target. Waiting for others…`
+            : 'Target locked. Waiting for others…';
 
-        data.players
-          .filter(p => aliveIds.includes(p.uid) && p.uid !== currentUser.uid)
+        // Mafia never see themselves or their partners as kill options.
+        shufflePickerOrder(data.players.filter(p => aliveIds.includes(p.uid) && roles[p.uid] !== 'MAFIA'), data)
           .forEach(player => {
             const isSelected = data.nightKillTarget === player.uid;
             const grad = AVATAR_COLORS[player.colorIdx % AVATAR_COLORS.length];
@@ -7197,8 +7277,7 @@
           ? 'Protection locked in! Waiting for the remaining night roles...'
           : 'Select any alive player (including yourself) to protect tonight:';
 
-        data.players
-          .filter(p => aliveIds.includes(p.uid))
+        shufflePickerOrder(data.players.filter(p => aliveIds.includes(p.uid)), data)
           .forEach(player => {
             const isSelected = data.nightSaveTarget === player.uid;
             const isMe = player.uid === currentUser.uid;
@@ -7237,8 +7316,7 @@
           ? 'Investigation complete! Waiting for Mafia & Doctor to finish...'
           : 'Tap 1 alive player to inspect their secret alignment:';
 
-        data.players
-          .filter(p => aliveIds.includes(p.uid) && p.uid !== currentUser.uid)
+        shufflePickerOrder(data.players.filter(p => aliveIds.includes(p.uid) && p.uid !== currentUser.uid), data)
           .forEach(player => {
             const isSelected = data.nightCheckTarget === player.uid;
             const grad = AVATAR_COLORS[player.colorIdx % AVATAR_COLORS.length];
@@ -7286,6 +7364,8 @@
       if (!currentRoomData || currentRoomData.gameType !== 'MAFIA' || currentRoomData.mafiaPhase !== 'night') return;
       triggerHaptic([50]);
       if (actionType === 'KILL' && !currentRoomData.nightKillTarget) {
+        const nightRoles = currentRoomData.mafiaRoles || {};
+        if (nightRoles[currentUser.uid] !== 'MAFIA' || nightRoles[targetUid] === 'MAFIA') return;
         await saveRoomPatch({ nightKillTarget: targetUid, nightKillerUid: currentUser.uid });
         showToast('Night target locked in!', 'warning');
       } else if (actionType === 'SAVE' && !currentRoomData.nightSaveTarget) {
@@ -7387,8 +7467,7 @@
       const grid = document.getElementById('mafia-voting-grid');
       grid.innerHTML = '';
 
-      data.players
-        .filter(p => aliveIds.includes(p.uid) && p.uid !== currentUser.uid)
+      shufflePickerOrder(data.players.filter(p => aliveIds.includes(p.uid) && p.uid !== currentUser.uid), data)
         .forEach(player => {
           grid.innerHTML += buildTwoClickVoteCardHtml(player, myVote, !amIAlive, Boolean(votes[player.uid]));
         });
@@ -8395,7 +8474,7 @@
         if (!currentRoomData || currentRoomData.gameType !== 'MAFIA' || currentRoomData.mafiaPhase !== 'night') return;
         const patch = {};
         if (needsMafiaBot) {
-          const targets = aliveIds.filter(uid => uid !== mafiaBot.uid);
+          const targets = aliveIds.filter(uid => roles[uid] !== 'MAFIA');
           patch.nightKillTarget = targets[Math.floor(Math.random() * targets.length)];
           patch.nightKillerUid = mafiaBot.uid;
         }
