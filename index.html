@@ -2050,7 +2050,7 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
     import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-    import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, collection, addDoc, arrayUnion, arrayRemove, query, where, orderBy, limit } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, collection, addDoc, arrayUnion, arrayRemove, query, where, orderBy, limit, runTransaction } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     // =========================================================================
     // 1. LIVE FIREBASE CONFIGURATION (odd-one-mafia)
@@ -2725,6 +2725,11 @@
     let leaderboardUnsubscribe = null;
     let heartbeatInterval = null;
     let roomHeartbeatInterval = null;
+    // When this player last joined the current room, and how many times the
+    // game has quietly put them back after an accidental drop.
+    let myRoomJoinedAt = 0;
+    let autoRejoinAttempts = 0;
+    let autoRejoinInFlight = false;
     let authModalMode = 'register';
     let activeRoomInvite = null;
 
@@ -2806,6 +2811,8 @@
             subscribeToPublicRooms();
             subscribeToGlobalLeaderboard();
             await restoreSavedProfileSession();
+            // If the phone reloaded the page mid-game, go straight back in.
+            await tryResumeSavedRoom();
           }
         });
 
@@ -3982,10 +3989,17 @@
       pendingGuessWinnerUid = null;
       pendingForceEndVote = false;
       pendingKickPlayerUid = null;
-      const resetPlayers = (currentRoomData.players || []).map(p => ({ ...p, score: 0 }));
       const wasInGame = currentRoomData.status !== 'lobby';
       // Clearing the target lets the host choose a new one (or none) for the next match.
-      await saveRoomPatch({ players: resetPlayers, status: 'lobby', winningPoints: 0 });
+      // Done on the latest list so a player joining right now isn't dropped.
+      await updateRoomAtomically(currentRoomCode, (data) => ({
+        patch: {
+          players: (data.players || []).map(p => ({ ...p, score: 0 })),
+          status: 'lobby',
+          winningPoints: 0
+        },
+        result: null
+      }));
       await appendChatMessage({
         round: currentRoomData.round || 0,
         senderId: 'SYSTEM',
@@ -4177,27 +4191,34 @@
       if (targetUid === currentUser.uid) return;
 
       const targetPlayer = (currentRoomData.players || []).find(p => p.uid === targetUid);
-      const updatedPlayers = (currentRoomData.players || []).filter(p => p.uid !== targetUid);
-      const nextMax = Math.max(
-        currentRoomData.gameType === 'MAFIA' ? 4 : 3,
-        Math.min(Number(currentRoomData.maxPlayers) || 4, updatedPlayers.length)
-      );
-
-      const updatedVotes = { ...(currentRoomData.votes || {}) };
-      delete updatedVotes[targetUid];
-      Object.keys(updatedVotes).forEach(voterUid => {
-        if (updatedVotes[voterUid] === targetUid) delete updatedVotes[voterUid];
-      });
-
-      const updatedAlive = (currentRoomData.alivePlayerIds || []).filter(id => id !== targetUid);
       pendingKickPlayerUid = null;
 
-      await saveRoomPatch({
-        players: updatedPlayers,
-        maxPlayers: nextMax,
-        votes: updatedVotes,
-        alivePlayerIds: updatedAlive,
-        drawTurnStartedAt: Date.now()
+      // Work on the latest room data so a kick never drops someone who is
+      // joining at the same moment. The "kicked" mark tells the removed
+      // player's screen this was a real kick, not an accidental drop.
+      await updateRoomAtomically(currentRoomCode, (data) => {
+        const updatedPlayers = (data.players || []).filter(p => p.uid !== targetUid);
+        const nextMax = Math.max(
+          data.gameType === 'MAFIA' ? 4 : 3,
+          Math.min(Number(data.maxPlayers) || 4, updatedPlayers.length)
+        );
+        const updatedVotes = { ...(data.votes || {}) };
+        delete updatedVotes[targetUid];
+        Object.keys(updatedVotes).forEach(voterUid => {
+          if (updatedVotes[voterUid] === targetUid) delete updatedVotes[voterUid];
+        });
+        const updatedAlive = (data.alivePlayerIds || []).filter(id => id !== targetUid);
+        return {
+          patch: {
+            players: updatedPlayers,
+            maxPlayers: nextMax,
+            votes: updatedVotes,
+            alivePlayerIds: updatedAlive,
+            drawTurnStartedAt: Date.now(),
+            kicked: { ...(data.kicked || {}), [targetUid]: Date.now() }
+          },
+          result: null
+        };
       });
 
       if (targetPlayer) {
@@ -4504,6 +4525,33 @@
       }
     }
 
+    // Safely changes the room's player list when several people may be doing
+    // it at the same moment (joining, leaving, kicking, filling bots).
+    // A Firestore transaction always works on the LATEST room data and retries
+    // automatically if someone else changed it first, so one player's join can
+    // never overwrite another's. `mutate(data)` returns { patch, result } —
+    // or { result } alone to write nothing.
+    async function updateRoomAtomically(code, mutate) {
+      if (firebaseReady && !isLocalFallback && db) {
+        const ref = getRoomDocRef(code);
+        return runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) return { status: 'missing' };
+          const { patch, result } = mutate(snap.data());
+          if (patch && Object.keys(patch).length) tx.update(ref, patch);
+          return result;
+        }, { maxAttempts: 15 }); // a full room joining at once still gets everyone in
+      }
+      // Local bot mode: single device, no race possible.
+      if (!currentRoomData || currentRoomData.roomCode !== code) return { status: 'missing' };
+      const { patch, result } = mutate(currentRoomData);
+      if (patch && Object.keys(patch).length) {
+        currentRoomData = { ...currentRoomData, ...patch };
+        renderRoomState(currentRoomData);
+      }
+      return result;
+    }
+
     // Writes a single vote without touching anyone else's, so simultaneous
     // votes from different players can't overwrite each other.
     async function saveSingleVote(voterUid, targetUid) {
@@ -4780,6 +4828,51 @@
       }
     };
 
+    // Adds (or refreshes) the current player in a room using a transaction, so
+    // many players joining at the same moment all get in. Returns
+    // { status: 'joined' | 'rejoined' | 'full' | 'in_progress' | 'missing' }.
+    // sinceJoinedAt (optional): when resuming an earlier visit, refuse if the
+    // host kicked this player after that time.
+    async function addMeToRoom(code, nickname, sinceJoinedAt = 0) {
+      return updateRoomAtomically(code, (data) => {
+        if (sinceJoinedAt) {
+          const kickedAt = Number((data.kicked || {})[currentUser.uid]) || 0;
+          if (kickedAt >= sinceJoinedAt - 5000) return { result: { status: 'kicked' } };
+        }
+        const maxPlayers = Math.min(maxCapFor(data.gameType), Math.max(3, Number(data.maxPlayers) || 4));
+        const players = Array.isArray(data.players) ? [...data.players] : [];
+        const existingIdx = players.findIndex(p => p.uid === currentUser.uid);
+
+        if (existingIdx !== -1) {
+          players[existingIdx] = {
+            ...players[existingIdx],
+            ...buildMyRoomPlayerObject(nickname, players[existingIdx].colorIdx),
+            score: players[existingIdx].score || 0
+          };
+          return { patch: { players }, result: { status: 'rejoined' } };
+        }
+
+        if (players.length >= maxPlayers) {
+          const botIdx = players.findIndex(p => p.isBot);
+          if (data.status === 'lobby' && botIdx !== -1) {
+            players[botIdx] = buildMyRoomPlayerObject(nickname, players[botIdx].colorIdx);
+            return { patch: { players }, result: { status: 'joined' } };
+          }
+          return { result: { status: 'full', maxPlayers } };
+        }
+
+        if (data.status !== 'lobby') return { result: { status: 'in_progress' } };
+
+        const usedColors = new Set(players.map(p => p.colorIdx));
+        let assignedColor = 0;
+        for (let i = 0; i < AVATAR_COLORS.length; i++) {
+          if (!usedColors.has(i)) { assignedColor = i; break; }
+        }
+        players.push(buildMyRoomPlayerObject(nickname, assignedColor));
+        return { patch: { players }, result: { status: 'joined' } };
+      });
+    }
+
     window.joinRoom = async function () {
       const nickname = getPlayerNickname();
       if (!nickname) return;
@@ -4805,70 +4898,26 @@
           }
         }
 
-        const ref = getRoomDocRef(code);
-        const snap = await getDoc(ref);
+        window.toggleJoinBrowseModal(false);
 
-        if (!snap.exists()) {
+        const outcome = await addMeToRoom(code, nickname);
+        if (outcome.status === 'missing') {
           showToast(`Room "${code}" not found. Check the code!`, 'error');
           return;
         }
-
-        const data = snap.data();
-        const maxPlayers = Math.min(10, Math.max(3, Number(data.maxPlayers) || 4));
-        const players = Array.isArray(data.players) ? [...data.players] : [];
-        const existingIdx = players.findIndex(p => p.uid === currentUser.uid);
-
-        window.toggleJoinBrowseModal(false);
-
-        if (existingIdx !== -1) {
-          players[existingIdx] = {
-            ...players[existingIdx],
-            ...buildMyRoomPlayerObject(nickname, players[existingIdx].colorIdx),
-            score: players[existingIdx].score || 0
-          };
-          await updateDoc(ref, { players });
-          subscribeToRoom(code);
-          enableRoomBackGuard();
-          startRoomHeartbeat();
+        if (outcome.status === 'full') {
+          showToast(`Room is full (${outcome.maxPlayers}/${outcome.maxPlayers} players)!`, 'warning');
           return;
         }
-
-        if (players.length >= maxPlayers) {
-          const botIdx = players.findIndex(p => p.isBot);
-          if (data.status === 'lobby' && botIdx !== -1) {
-            players[botIdx] = buildMyRoomPlayerObject(nickname, players[botIdx].colorIdx);
-            await updateDoc(ref, { players });
-            subscribeToRoom(code);
-            enableRoomBackGuard();
-            startRoomHeartbeat();
-            showToast(`Joined room ${code}!`, 'success');
-            return;
-          }
-          showToast(`Room is full (${maxPlayers}/${maxPlayers} players)!`, 'warning');
-          return;
-        }
-
-        if (data.status !== 'lobby') {
+        if (outcome.status === 'in_progress') {
           showToast('Match is already in progress in that room.', 'warning');
           return;
         }
 
-        const usedColors = new Set(players.map(p => p.colorIdx));
-        let assignedColor = 0;
-        for (let i = 0; i < AVATAR_COLORS.length; i++) {
-          if (!usedColors.has(i)) {
-            assignedColor = i;
-            break;
-          }
-        }
-
-        players.push(buildMyRoomPlayerObject(nickname, assignedColor));
-
-        await updateDoc(ref, { players });
         subscribeToRoom(code);
         enableRoomBackGuard();
         startRoomHeartbeat();
-        showToast(`Joined room ${code}!`, 'success');
+        if (outcome.status !== 'rejoined') showToast(`Joined room ${code}!`, 'success');
       } catch (err) {
         console.error('Join room error:', err);
         showToast('Could not join room. Check internet & try again.', 'error');
@@ -4889,6 +4938,8 @@
       if (botActionTimeout) clearTimeout(botActionTimeout);
       clearAllGameTimers();
       stopRoomHeartbeat();
+      forgetActiveRoom();
+      if (roomReconnectTimer) { clearTimeout(roomReconnectTimer); roomReconnectTimer = null; }
 
       const leavingCode = currentRoomCode;
       const leavingData = currentRoomData;
@@ -4904,20 +4955,20 @@
 
       if (firebaseReady && !isLocalFallback && db && leavingCode && leavingData && currentUser) {
         try {
-          const updatedPlayers = (leavingData.players || []).filter(p => p.uid !== currentUser.uid);
-          const remainingHumans = updatedPlayers.filter(p => !p.isBot);
-          if (remainingHumans.length > 0) {
-            const nextHostId = leavingData.hostId === currentUser.uid ? remainingHumans[0].uid : leavingData.hostId;
-            await updateDoc(getRoomDocRef(leavingCode), {
-              players: updatedPlayers,
-              hostId: nextHostId
-            });
-          } else {
-            await updateDoc(getRoomDocRef(leavingCode), {
-              isPublic: false,
-              players: []
-            });
-          }
+          // Remove only ourselves, working on the latest list, so leaving
+          // never wipes out someone who joined a moment ago.
+          const leaverUid = currentUser.uid;
+          await updateRoomAtomically(leavingCode, (data) => {
+            const players = Array.isArray(data.players) ? data.players : [];
+            if (!players.some(p => p.uid === leaverUid)) return { result: null };
+            const updatedPlayers = players.filter(p => p.uid !== leaverUid);
+            const remainingHumans = updatedPlayers.filter(p => !p.isBot);
+            if (remainingHumans.length > 0) {
+              const nextHostId = data.hostId === leaverUid ? remainingHumans[0].uid : data.hostId;
+              return { patch: { players: updatedPlayers, hostId: nextHostId }, result: null };
+            }
+            return { patch: { isPublic: false, players: [] }, result: null };
+          });
         } catch (e) {}
       }
 
@@ -4987,46 +5038,58 @@
       if (!currentRoomData || currentRoomData.hostId !== currentUser.uid) return;
       const minPlayers = currentRoomData.gameType === 'MAFIA' ? 4 : 3;
       const maxPlayers = Math.min(maxCapFor(currentRoomData.gameType), Math.max(minPlayers, Number(currentRoomData.maxPlayers) || 4));
-      const players = [...(currentRoomData.players || [])];
-      if (players.length >= maxPlayers) return;
+      // Fill on the latest list so bots never overwrite a player who just joined.
+      const filled = await updateRoomAtomically(currentRoomCode, (data) => {
+        const players = [...(data.players || [])];
+        if (players.length >= maxPlayers) return { result: false };
 
-      const usedColors = new Set(players.map(p => p.colorIdx));
-      let botCounter = 0;
+        const usedColors = new Set(players.map(p => p.colorIdx));
+        let botCounter = 0;
 
-      while (players.length < maxPlayers) {
-        let colorIdx = 0;
-        for (let i = 0; i < AVATAR_COLORS.length; i++) {
-          if (!usedColors.has(i)) {
-            colorIdx = i;
-            usedColors.add(i);
-            break;
+        while (players.length < maxPlayers) {
+          let colorIdx = 0;
+          for (let i = 0; i < AVATAR_COLORS.length; i++) {
+            if (!usedColors.has(i)) {
+              colorIdx = i;
+              usedColors.add(i);
+              break;
+            }
           }
+          players.push({
+            uid: `bot_${Date.now()}_${botCounter}`,
+            username: '',
+            name: BOT_NAMES[botCounter % BOT_NAMES.length],
+            colorIdx,
+            score: 0,
+            isBot: true,
+            avatarFrame: 'cyber',
+            victoryEmote: '🤖 Beep Boop GG!',
+            badgeLabel: '🤖 AI Bot',
+            lastSeen: Date.now(),
+            joinedAt: Date.now() + botCounter
+          });
+          botCounter++;
         }
-        players.push({
-          uid: `bot_${Date.now()}_${botCounter}`,
-          username: '',
-          name: BOT_NAMES[botCounter % BOT_NAMES.length],
-          colorIdx,
-          score: 0,
-          isBot: true,
-          avatarFrame: 'cyber',
-          victoryEmote: '🤖 Beep Boop GG!',
-          badgeLabel: '🤖 AI Bot',
-          lastSeen: Date.now(),
-          joinedAt: Date.now() + botCounter
-        });
-        botCounter++;
-      }
 
-      await saveRoomPatch({ players });
-      showToast(`Filled all ${maxPlayers} seats! Ready to start.`, 'success');
+        return { patch: { players }, result: true };
+      });
+      if (filled) showToast(`Filled all ${maxPlayers} seats! Ready to start.`, 'success');
     };
 
     // =========================================================================
     // 19. REAL-TIME SUBSCRIPTIONS & STATE ROUTING
     // =========================================================================
-    function subscribeToRoom(code) {
+    // keepJoinTime: true when only reconnecting the live listeners (phone woke
+    // up, internet came back) — the player didn't newly join, so the join time
+    // used for kick detection must stay the same.
+    function subscribeToRoom(code, { keepJoinTime = false } = {}) {
       currentRoomCode = code;
+      if (!keepJoinTime) {
+        myRoomJoinedAt = Date.now();
+        autoRejoinAttempts = 0;
+        autoRejoinInFlight = false;
+      }
+      rememberActiveRoom(code);
       document.getElementById('header-room-code').textContent = code;
 
       if (roomUnsubscribe) roomUnsubscribe();
@@ -5044,8 +5107,37 @@
 
           const stillInRoom = (incoming.players || []).some(p => p.uid === currentUser.uid);
           if (!stillInRoom) {
-            showToast('👢 You were removed from the room by the host.', 'warning');
-            window.leaveRoom();
+            // Only a real host kick leaves a "kicked" mark with a time after we
+            // joined. Anything else is an accidental drop (e.g. an old version
+            // of the game on someone's phone overwrote the list) — quietly put
+            // ourselves back instead of throwing the player out.
+            const kickedAt = Number((incoming.kicked || {})[currentUser.uid]) || 0;
+            if (kickedAt >= myRoomJoinedAt - 5000) {
+              showToast('👢 You were removed from the room by the host.', 'warning');
+              window.leaveRoom();
+              return;
+            }
+            if (!autoRejoinInFlight && autoRejoinAttempts < 3) {
+              autoRejoinInFlight = true;
+              autoRejoinAttempts++;
+              const me = (currentRoomData && currentRoomData.players || []).find(p => p.uid === currentUser.uid);
+              addMeToRoom(code, (me && me.name) || (userProfile && userProfile.displayName) || 'Player')
+                .then(outcome => {
+                  if (outcome.status === 'joined' || outcome.status === 'rejoined') return;
+                  showToast(outcome.status === 'full'
+                    ? '⚠️ You lost your seat and the room is now full.'
+                    : '⚠️ You were disconnected from the room.', 'warning');
+                  window.leaveRoom();
+                })
+                .catch(() => {
+                  showToast('⚠️ You were disconnected from the room.', 'warning');
+                  window.leaveRoom();
+                })
+                .finally(() => { autoRejoinInFlight = false; });
+            } else if (!autoRejoinInFlight) {
+              showToast('⚠️ You were disconnected from the room.', 'warning');
+              window.leaveRoom();
+            }
             return;
           }
 
@@ -5064,6 +5156,7 @@
           const prevHostId = currentRoomData ? currentRoomData.hostId : '';
 
           currentRoomData = incoming;
+          rememberActiveRoom(code); // keeps the saved name and "last active" time fresh
 
           if (prevHostId && prevHostId !== currentUser.uid && currentRoomData.hostId === currentUser.uid) {
             showToast('👑 Previous host left — you are now the Room Host!', 'info');
@@ -5095,7 +5188,11 @@
 
           renderRoomState(currentRoomData);
         },
-        (error) => console.error('Room listener error:', error)
+        (error) => {
+          console.error('Room listener error:', error);
+          // Don't leave the screen frozen: try to reconnect shortly.
+          scheduleRoomReconnect(3000);
+        }
       );
 
       chatUnsubscribe = onSnapshot(
@@ -5106,8 +5203,117 @@
           allMessages.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
           renderChatMessages(allMessages);
         },
-        (error) => console.error('Chat listener error:', error)
+        (error) => {
+          console.error('Chat listener error:', error);
+          scheduleRoomReconnect(3000);
+        }
       );
+    }
+
+    // =========================================================================
+    // STAYING CONNECTED: phone lock, app switch, slow internet, page reload
+    // =========================================================================
+    const ACTIVE_ROOM_KEY = 'odd_one_mafia_active_room_v1';
+    const ACTIVE_ROOM_MAX_AGE_MS = 3 * 60 * 60 * 1000; // forget after 3 hours
+    let roomReconnectTimer = null;
+    let lastRoomReconnectAt = 0;
+    let resumeRoomAttempted = false;
+
+    // Remembers the room on this device so a reload (phones often reload a
+    // tab that was in the background) can put the player straight back in.
+    function rememberActiveRoom(code) {
+      if (isLocalFallback) return;
+      try {
+        const me = (currentRoomData && currentRoomData.players || []).find(p => p.uid === currentUser.uid);
+        const prev = JSON.parse(localStorage.getItem(ACTIVE_ROOM_KEY) || 'null');
+        localStorage.setItem(ACTIVE_ROOM_KEY, JSON.stringify({
+          code,
+          uid: currentUser.uid,
+          joinedAt: myRoomJoinedAt,
+          name: (me && me.name) || (prev && prev.code === code && prev.name) || (userProfile && userProfile.displayName) || '',
+          savedAt: Date.now()
+        }));
+      } catch (e) {}
+    }
+
+    function forgetActiveRoom() {
+      try { localStorage.removeItem(ACTIVE_ROOM_KEY); } catch (e) {}
+    }
+
+    async function pingMyPresence() {
+      if (!currentRoomCode || !firebaseReady || isLocalFallback || !db) return;
+      try {
+        await updateDoc(getRoomDocRef(currentRoomCode), { [`presence.${currentUser.uid}`]: Date.now() });
+      } catch (e) {}
+    }
+
+    // Re-attaches the live room + chat listeners. A fresh listener delivers the
+    // latest room state straight away, which un-freezes a screen that missed
+    // updates while the phone was locked or offline.
+    function reconnectRoomListeners() {
+      if (!currentRoomCode || isLocalFallback || !db) return;
+      const now = Date.now();
+      if (now - lastRoomReconnectAt < 2000) return;
+      lastRoomReconnectAt = now;
+      subscribeToRoom(currentRoomCode, { keepJoinTime: true });
+      pingMyPresence();
+    }
+
+    function scheduleRoomReconnect(delayMs) {
+      if (roomReconnectTimer) return;
+      roomReconnectTimer = setTimeout(() => {
+        roomReconnectTimer = null;
+        if (navigator.onLine === false) { scheduleRoomReconnect(5000); return; }
+        reconnectRoomListeners();
+      }, delayMs);
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && currentRoomCode) reconnectRoomListeners();
+    });
+    window.addEventListener('online', () => {
+      if (currentRoomCode) {
+        showToast('📶 Back online — syncing the game…', 'info');
+        reconnectRoomListeners();
+      }
+    });
+    window.addEventListener('offline', () => {
+      if (currentRoomCode) showToast('📵 You are offline. The game will sync when your internet is back.', 'warning');
+    });
+    window.addEventListener('pageshow', (e) => {
+      if (e.persisted && currentRoomCode) reconnectRoomListeners();
+    });
+
+    // After a page reload, put the player back into the room they were in.
+    async function tryResumeSavedRoom() {
+      if (resumeRoomAttempted || currentRoomCode || isLocalFallback || !db || !currentUser) return;
+      resumeRoomAttempted = true;
+      let saved = null;
+      try { saved = JSON.parse(localStorage.getItem(ACTIVE_ROOM_KEY) || 'null'); } catch (e) {}
+      if (!saved || !saved.code) return;
+      if (saved.uid !== currentUser.uid || Date.now() - (Number(saved.savedAt) || 0) > ACTIVE_ROOM_MAX_AGE_MS) {
+        forgetActiveRoom();
+        return;
+      }
+      try {
+        const name = saved.name || (userProfile && userProfile.displayName) || 'Player';
+        const outcome = await addMeToRoom(saved.code, name, Number(saved.joinedAt) || 0);
+        if (outcome.status !== 'joined' && outcome.status !== 'rejoined') {
+          forgetActiveRoom();
+          if (outcome.status === 'kicked') showToast('👢 You were removed from your last room by the host.', 'warning');
+          else if (outcome.status === 'in_progress') showToast(`Room ${saved.code} started a new match without you — join again from the lobby.`, 'info');
+          return;
+        }
+        myRoomJoinedAt = Number(saved.joinedAt) || Date.now();
+        autoRejoinAttempts = 0;
+        autoRejoinInFlight = false;
+        subscribeToRoom(saved.code, { keepJoinTime: true });
+        enableRoomBackGuard();
+        startRoomHeartbeat();
+        showToast(`🔄 Reconnected to room ${saved.code}!`, 'success');
+      } catch (e) {
+        console.warn('Could not resume room:', e);
+      }
     }
 
     function renderRoomState(data) {
