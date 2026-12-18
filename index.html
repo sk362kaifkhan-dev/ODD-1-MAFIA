@@ -1259,6 +1259,16 @@
             </div>
             <p id="mafia-saved-hint" class="text-[10px] text-slate-400 text-center leading-snug"></p>
           </div>
+          <div class="pt-1.5 border-t border-rose-500/20 space-y-1.5">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-slate-300">🤫 Poker Face Mode</span>
+            <div class="grid grid-cols-2 gap-1.5">
+              <button type="button" onclick="window.updateLobbySettings({ mafiaPokerFace: false })" data-pokerface="0"
+                class="mafia-pokerface-btn min-h-[40px] rounded-xl border text-xs font-extrabold transition">Off</button>
+              <button type="button" onclick="window.updateLobbySettings({ mafiaPokerFace: true })" data-pokerface="1"
+                class="mafia-pokerface-btn min-h-[40px] rounded-xl border text-xs font-extrabold transition">🤫 On</button>
+            </div>
+            <p id="mafia-pokerface-hint" class="text-[10px] text-slate-400 text-center leading-snug"></p>
+          </div>
         </div>
 
         <!-- GUESS THE NAME RULES CARD -->
@@ -1484,6 +1494,18 @@
           <p class="text-xs font-bold text-slate-200">You are sleeping safely while night roles act...</p>
           <p class="text-[11px] text-slate-400">Morning chat & voting will open automatically as soon as they finish!</p>
         </div>
+
+        <!-- Poker Face Mode: one neutral box that looks the same for every role -->
+        <div id="mafia-night-poker-box" class="hidden p-6 rounded-2xl bg-slate-950/70 border border-slate-800 text-center space-y-1.5">
+          <div id="mafia-night-poker-icon" class="text-3xl">🌙</div>
+          <p id="mafia-night-poker-text" class="text-xs font-bold text-slate-200"></p>
+        </div>
+
+        <!-- Poker Face Mode: host can end the night at any time -->
+        <button id="mafia-night-skip-btn" type="button" onclick="window.mafiaHostSkipNight()"
+          class="hidden w-full py-2.5 rounded-xl border border-slate-600 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-extrabold transition active:scale-[0.98]">
+          ⏭️ Skip &amp; Continue
+        </button>
       </div>
 
       <!-- DAY PHASE PANEL (WITH CHAT / VOTE TABS) -->
@@ -5204,6 +5226,7 @@
           mafiaRecruiter: false,
           mafiaSeeRole: false,
           mafiaHideSavedName: false,
+          mafiaPokerFace: true,
           crossServerMode: false,
           selectedPack: 'ALL',
           category: '',
@@ -5244,6 +5267,7 @@
           nightKillerUid: null,
           nightSaveTarget: null,
           nightCheckTarget: null,
+          nightDone: {},
           morningReport: '',
           clueGiverId: '',
           guessSecretWord: '',
@@ -5636,7 +5660,7 @@
       }
       // The Doctor-save report style is locked once a match starts, so the
       // host can't flip it mid-game to learn or hide who was saved.
-      if (('mafiaHideSavedName' in partialSettings || 'mafiaCount' in partialSettings || 'mafiaSeeRole' in partialSettings) && currentRoomData.status !== 'lobby') {
+      if (('mafiaHideSavedName' in partialSettings || 'mafiaCount' in partialSettings || 'mafiaSeeRole' in partialSettings || 'mafiaPokerFace' in partialSettings) && currentRoomData.status !== 'lobby') {
         showToast('This setting can only be changed in the lobby before the game starts.', 'warning');
         return;
       }
@@ -6386,6 +6410,20 @@
           ? `If the Mafia is still alive after Day ${mafiaMaxDays}'s vote, the Mafia wins!`
           : 'The game continues until the Mafia is caught or outnumbers the village.';
 
+        const pokerFaceOn = isPokerFaceOn(data);
+        document.querySelectorAll('.mafia-pokerface-btn').forEach(btn => {
+          btn.disabled = !isHost;
+          const isActive = (btn.getAttribute('data-pokerface') === '1') === pokerFaceOn;
+          btn.className = `mafia-pokerface-btn min-h-[40px] rounded-xl border text-xs font-extrabold transition active:scale-95 ${
+            isActive
+              ? 'border-rose-400 bg-rose-500/20 text-rose-200'
+              : 'border-slate-800 bg-slate-950/60 text-slate-400'
+          }`;
+        });
+        document.getElementById('mafia-pokerface-hint').textContent = pokerFaceOn
+          ? 'Everyone taps at night (villagers pick who they suspect, which changes nothing) and every screen looks the same, so nobody can spot roles by watching fingers.'
+          : 'Off: classic night. Only the Mafia, Doctor and Detective tap.';
+
         const hideSaved = Boolean(data.mafiaHideSavedName);
         document.querySelectorAll('.mafia-saved-btn').forEach(btn => {
           btn.disabled = !isHost;
@@ -6776,6 +6814,7 @@
           nightRecruitTarget: null,
           nightSaveTarget: null,
           nightCheckTarget: null,
+          nightDone: {},
           detectiveChecks: [],
           morningReport: '',
           recruiterActive,
@@ -8080,6 +8119,13 @@
         roleTitle.textContent = '🧑‍🌾 INNOCENT VILLAGER';
         roleDesc.textContent = 'Watch closely during the morning discussion and vote out the Mafia!';
       }
+      if (isPokerFaceOn(data)) {
+        // Poker Face Mode: just the role in words. No role icons.
+        const plainRole = { MAFIA: 'Mafia', DOCTOR: 'Doctor', DETECTIVE: 'Detective' }[myRole] || 'Villager';
+        roleTitle.textContent = `YOUR ROLE: ${plainRole.toUpperCase()}`;
+        const partnerLabel = partnerLine.querySelector('div');
+        if (partnerLabel) partnerLabel.textContent = partnerLabel.textContent.replace('🤝 ', '');
+      }
       renderDetectiveReport(data, myRole, phase, turnNum);
 
       // Private "recruit mailbox" note: only the Mafia who sent the invitation.
@@ -8150,7 +8196,17 @@
         return;
       }
       const roles = data.mafiaRoles || {};
-      box.classList.remove('hidden');
+      const pokerFace = isPokerFaceOn(data);
+      box.className = pokerFace
+        ? 'p-3 rounded-2xl bg-slate-950/70 border border-slate-700 text-center space-y-1'
+        : 'p-3 rounded-2xl bg-amber-500/15 border border-amber-400/50 text-center space-y-1';
+      const boxHeader = box.querySelector('div');
+      if (boxHeader) {
+        boxHeader.className = pokerFace
+          ? 'text-[10px] font-extrabold uppercase tracking-wider text-slate-300'
+          : 'text-[10px] font-extrabold uppercase tracking-wider text-amber-300';
+        boxHeader.textContent = pokerFace ? 'Your night results' : '🔍 Secret Investigation Report';
+      }
       const verdictOf = (c) => c.verdict || (roles[c.targetUid] === 'MAFIA' ? 'MAFIA' : 'INNOCENT');
       textEl.innerHTML = checks.map((c, idx) => {
         const p = data.players.find(pl => pl.uid === c.targetUid);
@@ -8209,6 +8265,16 @@
       const killChosen = Boolean(data.nightKillTarget || data.nightRecruitTarget);
       const saveChosen = !isDoctorAlive || Boolean(data.nightSaveTarget);
       const checkChosen = !isDetectiveAlive || Boolean(data.nightCheckTarget);
+
+      if (isPokerFaceOn(data)) {
+        renderMafiaNightPokerFace(data, isHost, realRole, amIAlive, aliveIds,
+          { killChosen, saveChosen, checkChosen, isDoctorAlive, isDetectiveAlive });
+        return;
+      }
+      // Classic night: make sure the Poker Face pieces are off.
+      document.getElementById('mafia-night-poker-box').classList.add('hidden');
+      document.getElementById('mafia-night-skip-btn').classList.add('hidden');
+      document.getElementById('mafia-victim-role-box').className = 'hidden p-3 rounded-2xl bg-rose-500/15 border border-rose-400/50 text-center';
 
       const neededActions = 1 + (isDoctorAlive ? 1 : 0) + (isDetectiveAlive ? 1 : 0);
       const doneActions = (killChosen ? 1 : 0)
@@ -8438,6 +8504,14 @@
         if (isSelfSave) savePatch.doctorSelfSaveUsed = true;
         await saveRoomPatch(savePatch);
         showToast('✅ Choice locked in!', 'info');
+      } else if (actionType === 'SUSPECT') {
+        // Poker Face Mode: a villager's pick changes nothing. It is not even
+        // stored - it only marks this player as done for tonight.
+        const myNightRole = nightRoles[currentUser.uid];
+        if (myNightRole === 'MAFIA' || myNightRole === 'DOCTOR' || myNightRole === 'DETECTIVE') return;
+        if ((currentRoomData.nightDone || {})[currentUser.uid]) return;
+        await markMyNightDone();
+        showToast('✅ Choice locked in!', 'info');
       } else if (actionType === 'CHECK' && !currentRoomData.nightCheckTarget) {
         if (nightRoles[currentUser.uid] !== 'DETECTIVE') return;
         await saveRoomPatch({ nightCheckTarget: targetUid });
@@ -8446,6 +8520,254 @@
         showToast('✅ Choice locked in!', 'info');
       }
     };
+
+    // =========================================================================
+    // POKER FACE MODE (Mafia): everyone taps at night, every screen looks alike
+    // =========================================================================
+    // On by default; rooms created before this option existed count as On.
+    function isPokerFaceOn(data) {
+      return Boolean(data) && data.mafiaPokerFace !== false;
+    }
+
+    function hasDoneNightAction(data, uid, role, killChosen) {
+      const done = data.nightDone || {};
+      if (role === 'MAFIA') return killChosen && (data.nightKillerUid === uid || Boolean(done[uid]));
+      if (role === 'DOCTOR') return Boolean(data.nightSaveTarget);
+      if (role === 'DETECTIVE') return Boolean(data.nightCheckTarget);
+      return Boolean(done[uid]);
+    }
+
+    // Living human players who still have to tap tonight (bots never hold the night up).
+    function getPokerFaceWaitingUids(data, aliveIds, killChosen) {
+      const roles = data.mafiaRoles || {};
+      return (data.players || [])
+        .filter(p => !p.isBot && aliveIds.includes(p.uid))
+        .filter(p => !hasDoneNightAction(data, p.uid, roles[p.uid] || 'VILLAGER', killChosen))
+        .map(p => p.uid);
+    }
+
+    async function markMyNightDone() {
+      if (!currentRoomData || !currentRoomCode) return;
+      const uid = currentUser.uid;
+      try {
+        if (firebaseReady && !isLocalFallback && db) {
+          await updateDoc(getRoomDocRef(currentRoomCode), { [`nightDone.${uid}`]: true });
+        } else {
+          await saveRoomPatch({ nightDone: { ...(currentRoomData.nightDone || {}), [uid]: true } });
+        }
+      } catch (e) {
+        showToast('Could not save your choice. Check internet & try again.', 'error');
+      }
+    }
+
+    function plainRoleLabel(role) {
+      if (role === 'DOCTOR') return 'the Doctor';
+      if (role === 'DETECTIVE') return 'the Detective';
+      if (role === 'MAFIA') return 'Mafia';
+      return 'a Villager';
+    }
+
+    // Two-Mafia games: the partner who didn't pick taps to see the target's role.
+    // The role shows on this phone straight away; the tap counts as "done" a
+    // few seconds later, so a partner who taps last still has time to read it
+    // before morning arrives.
+    let mafiaPartnerRevealKey = '';
+    function mafiaNightKey(d) {
+      return `${d.roomCode || currentRoomCode}_${d.round}_${d.mafiaTurnNumber || 1}`;
+    }
+    window.mafiaPartnerSeeRole = async function () {
+      const d = currentRoomData;
+      if (!d || d.gameType !== 'MAFIA' || d.mafiaPhase !== 'night') return;
+      if ((d.mafiaRoles || {})[currentUser.uid] !== 'MAFIA') return;
+      if (!(d.nightKillTarget || d.nightRecruitTarget)) return;
+      if (!(d.alivePlayerIds || []).includes(currentUser.uid)) return;
+      const key = mafiaNightKey(d);
+      if (mafiaPartnerRevealKey === key) return;
+      mafiaPartnerRevealKey = key;
+      triggerHaptic([50]);
+      renderRoomState(currentRoomData);
+      showToast('✅ Choice locked in!', 'info');
+      setTimeout(() => {
+        const cur = currentRoomData;
+        if (cur && cur.mafiaPhase === 'night' && mafiaNightKey(cur) === key) markMyNightDone();
+      }, 3000);
+    };
+
+    // Host only: end the night now. Whoever hasn't chosen loses their action.
+    let mafiaSkipArmedUntil = 0;
+    function updateMafiaSkipLabel() {
+      const btn = document.getElementById('mafia-night-skip-btn');
+      if (!btn) return;
+      btn.textContent = Date.now() < mafiaSkipArmedUntil
+        ? "⚠️ Tap again to continue (anyone who hasn't chosen loses their action)"
+        : '⏭️ Skip & Continue';
+    }
+    window.mafiaHostSkipNight = async function () {
+      const d = currentRoomData;
+      if (!d || d.gameType !== 'MAFIA' || d.mafiaPhase !== 'night' || d.hostId !== currentUser.uid) return;
+      if (Date.now() > mafiaSkipArmedUntil) {
+        mafiaSkipArmedUntil = Date.now() + 4000;
+        updateMafiaSkipLabel();
+        setTimeout(updateMafiaSkipLabel, 4100);
+        return;
+      }
+      mafiaSkipArmedUntil = 0;
+      updateMafiaSkipLabel();
+      await resolveMafiaNightPhase(d);
+    };
+
+    function renderMafiaNightPokerFace(data, isHost, realRole, amIAlive, aliveIds, status) {
+      const { killChosen, saveChosen, checkChosen, isDoctorAlive, isDetectiveAlive } = status;
+      const roles = data.mafiaRoles || {};
+      const me = currentUser.uid;
+      const roleVisible = secretPeekVisible.mafia !== false;
+      const turnNum = data.mafiaTurnNumber || 1;
+
+      // Only changes when someone dies - never when someone taps.
+      // The Mafia team counts as 1, however many Mafia are alive.
+      const mafiaAwake = aliveIds.some(uid => roles[uid] === 'MAFIA') ? 1 : 0;
+      const awake = mafiaAwake + (isDoctorAlive ? 1 : 0) + (isDetectiveAlive ? 1 : 0);
+      document.getElementById('mafia-night-status-pill').textContent = `🌙 Awake tonight: ${awake}`;
+
+      const actionTitle = document.getElementById('mafia-night-action-title');
+      const actionSub = document.getElementById('mafia-night-action-sub');
+      const targetsGrid = document.getElementById('mafia-night-targets-grid');
+      const villagerWait = document.getElementById('mafia-night-villager-wait');
+      const pokerBox = document.getElementById('mafia-night-poker-box');
+      const pokerIcon = document.getElementById('mafia-night-poker-icon');
+      const pokerText = document.getElementById('mafia-night-poker-text');
+      const victimBox = document.getElementById('mafia-victim-role-box');
+      const victimText = document.getElementById('mafia-victim-role-text');
+      const skipBtn = document.getElementById('mafia-night-skip-btn');
+
+      targetsGrid.innerHTML = '';
+      targetsGrid.classList.add('hidden');
+      villagerWait.classList.add('hidden');
+      pokerBox.classList.add('hidden');
+      victimBox.className = 'hidden p-3 rounded-2xl bg-slate-950/70 border border-slate-700 text-center';
+      victimText.innerHTML = '';
+      actionTitle.textContent = `🌙 Night ${turnNum} — Make your choice`;
+      actionSub.textContent = '';
+
+      const showBox = (icon, text) => {
+        pokerIcon.textContent = icon;
+        pokerText.textContent = text;
+        pokerBox.classList.remove('hidden');
+      };
+
+      const targetUid = data.nightKillTarget || data.nightRecruitTarget;
+      const targetName = targetUid ? ((data.players.find(p => p.uid === targetUid) || {}).name || 'A player') : '';
+      const mafiaTotal = Object.values(roles).filter(r => r === 'MAFIA').length;
+      const partnerPending = realRole === 'MAFIA' && killChosen && data.nightKillerUid !== me && !(data.nightDone || {})[me];
+
+      if (!amIAlive) {
+        showBox('💀', 'You are out of the game. The night goes on without you…');
+      } else if (!roleVisible) {
+        // Same for every role while the card is hidden.
+        showBox('🔒', 'Tap Peek on your role card to see your night choice.');
+      } else if (partnerPending) {
+        // Small message for the Mafia partner: who was chosen + tap to see their role.
+        if (mafiaPartnerRevealKey === mafiaNightKey(data)) {
+          // Tapped "See role": show it while the tap is being saved.
+          showBox('✅', 'Choice locked in — waiting for the night to end…');
+          victimText.textContent = `🎯 ${targetName} is ${plainRoleLabel(roles[targetUid])}.`;
+        } else {
+          const label = data.nightRecruitTarget ? "📩 Tonight's invite" : "🎯 Tonight's target";
+          victimText.innerHTML = `${label}: <span class="font-extrabold">${escapeHtml(targetName)}</span>
+            <button type="button" onclick="window.mafiaPartnerSeeRole()"
+              class="ml-1.5 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-extrabold text-white transition active:scale-95">👁️ See role</button>`;
+        }
+      } else if (hasDoneNightAction(data, me, realRole, killChosen)) {
+        showBox('✅', 'Choice locked in — waiting for the night to end…');
+        // Killer (2-Mafia games, as before) and the partner who tapped "See role".
+        const isKiller = data.nightKillerUid === me;
+        if (realRole === 'MAFIA' && targetUid && ((isKiller && mafiaTotal > 1) || !isKiller)) {
+          victimText.textContent = `🎯 ${targetName} is ${plainRoleLabel(roles[targetUid])}.`;
+        }
+      } else {
+        let question = '';
+        let action = '';
+        let pool = [];
+        if (realRole === 'MAFIA') {
+          const eligibility = getRecruitEligibility(data, aliveIds);
+          const modeKey = `${data.roomCode || ''}_${data.round}_${turnNum}`;
+          if (mafiaNightModeKey !== modeKey) { mafiaNightModeKey = modeKey; mafiaNightMode = 'KILL'; }
+          const recruitMode = eligibility.allowed && mafiaNightMode === 'RECRUIT';
+          const isBlackmail = eligibility.kind === 'blackmail';
+          question = recruitMode
+            ? (isBlackmail ? 'Who will you blackmail?' : 'Who will you invite to the Mafia?')
+            : 'Who will you eliminate?';
+          action = recruitMode ? 'RECRUIT' : 'KILL';
+          pool = data.players.filter(p => aliveIds.includes(p.uid) && roles[p.uid] !== 'MAFIA');
+          if (eligibility.allowed) {
+            const modeBtn = (on) => on
+              ? 'border-violet-400 bg-violet-500/25 text-white'
+              : 'border-slate-700 bg-slate-900 text-slate-400';
+            targetsGrid.innerHTML += `
+              <div class="sm:col-span-2 grid grid-cols-2 gap-2">
+                <button type="button" onclick="window.setMafiaNightMode('KILL')"
+                  class="py-2.5 rounded-xl border text-xs font-extrabold transition ${modeBtn(!recruitMode)}">Eliminate</button>
+                <button type="button" onclick="window.setMafiaNightMode('RECRUIT')"
+                  class="py-2.5 rounded-xl border text-xs font-extrabold transition ${modeBtn(recruitMode)}">${isBlackmail ? 'Blackmail' : 'Recruit'}</button>
+              </div>`;
+          }
+        } else if (realRole === 'DOCTOR') {
+          question = data.doctorSelfSaveUsed ? 'Who will you save? (your self-save is used up)' : 'Who will you save?';
+          action = 'SAVE';
+          pool = data.players.filter(p => aliveIds.includes(p.uid));
+        } else if (realRole === 'DETECTIVE') {
+          question = 'Who will you check?';
+          action = 'CHECK';
+          pool = data.players.filter(p => aliveIds.includes(p.uid) && p.uid !== me);
+        } else {
+          question = 'Who do you think is Mafia?';
+          action = 'SUSPECT';
+          pool = data.players.filter(p => aliveIds.includes(p.uid) && p.uid !== me);
+        }
+        actionSub.textContent = question;
+        targetsGrid.classList.remove('hidden');
+
+        // One neutral button style for every role.
+        shufflePickerOrder(pool, data).forEach(player => {
+          const isMe = player.uid === me;
+          const locked = action === 'SAVE' && isMe && Boolean(data.doctorSelfSaveUsed);
+          const grad = AVATAR_COLORS[player.colorIdx % AVATAR_COLORS.length];
+          targetsGrid.innerHTML += `
+            <button type="button" onclick="window.submitMafiaNightAction('${action}', '${player.uid}')" ${locked ? 'disabled' : ''}
+              class="p-3 rounded-2xl border text-left transition flex items-center justify-between active:scale-[0.98] ${
+                locked
+                  ? 'bg-slate-900/50 border-slate-800 opacity-60'
+                  : 'bg-slate-900 hover:bg-slate-800 border-slate-700 hover:border-violet-400'
+              }">
+              <div class="flex items-center gap-2.5 min-w-0">
+                <div class="keep-light-text w-8 h-8 rounded-xl bg-gradient-to-br ${grad} flex items-center justify-center font-display font-extrabold text-white text-xs shrink-0">
+                  ${escapeHtml(player.name.slice(0, 2).toUpperCase())}
+                </div>
+                <div class="truncate">
+                  <div class="font-bold text-xs text-white truncate">${escapeHtml(player.name)}${isMe ? ' (You)' : ''}</div>
+                  <div class="text-[10px] text-slate-400">${locked ? 'Self-save already used' : 'Tap to choose'}</div>
+                </div>
+              </div>
+            </button>
+          `;
+        });
+      }
+
+      victimBox.classList.toggle('hidden', !roleVisible || victimText.textContent.trim() === '');
+
+      if (isHost) {
+        skipBtn.classList.remove('hidden');
+        updateMafiaSkipLabel();
+        const waiting = getPokerFaceWaitingUids(data, aliveIds, killChosen);
+        if (killChosen && saveChosen && checkChosen && waiting.length === 0) {
+          resolveMafiaNightPhase(data);
+        } else {
+          scheduleMafiaNightBots(data, isDoctorAlive, isDetectiveAlive);
+        }
+      } else {
+        skipBtn.classList.add('hidden');
+      }
+    }
 
     // Room updates arrive often (presence, chat, votes), and the host re-renders
     // on each one. Without this guard a phase could be resolved more than once
@@ -8904,6 +9226,7 @@
         nightRecruitTarget: null,
         nightSaveTarget: null,
         nightCheckTarget: null,
+        nightDone: {},
         votes: {}
       });
 
