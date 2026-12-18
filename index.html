@@ -2252,7 +2252,7 @@
   <script type="module">
     import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
     import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
-    import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, collection, addDoc, arrayUnion, arrayRemove, query, where, orderBy, limit, runTransaction, getDocs } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+    import { getFirestore, doc, getDoc, setDoc, updateDoc, onSnapshot, collection, addDoc, arrayUnion, arrayRemove, query, where, orderBy, limit, runTransaction, getDocs, writeBatch } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
 
     // =========================================================================
     // 1. LIVE FIREBASE CONFIGURATION (odd-one-mafia)
@@ -3068,6 +3068,8 @@
             await restoreSavedProfileSession();
             // If the phone reloaded the page mid-game, go straight back in.
             await tryResumeSavedRoom();
+            // Quiet background clean-up of abandoned rooms (rarely does anything).
+            setTimeout(() => { sweepAbandonedRooms(); }, 8000);
           }
         });
 
@@ -4983,6 +4985,86 @@
       return clean;
     }
 
+    // =========================================================================
+    // ROOM CLEAN-UP: delete finished / abandoned rooms with their chat
+    // =========================================================================
+    // Deletes the sub-documents (chat messages, presence) in batches, then the room.
+    async function deleteRoomSubDocs(code) {
+      for (const sub of ['messages', 'presence']) {
+        const snap = await getDocs(collection(db, 'rooms', code, sub));
+        const refs = snap.docs.map(d => d.ref);
+        for (let i = 0; i < refs.length; i += 400) {
+          const batch = writeBatch(db);
+          refs.slice(i, i + 400).forEach(ref => batch.delete(ref));
+          await batch.commit();
+        }
+      }
+    }
+
+    // Only deletes if the room is STILL empty, so someone who joined a moment
+    // after the last player left is never thrown out.
+    async function deleteRoomIfStillEmpty(code) {
+      if (!firebaseReady || isLocalFallback || !db || !code) return;
+      const ref = getRoomDocRef(code);
+      const deleted = await runTransaction(db, async (tx) => {
+        const snap = await tx.get(ref);
+        if (!snap.exists()) return true;
+        const humans = (snap.data().players || []).filter(p => !p.isBot);
+        if (humans.length > 0) return false;
+        tx.delete(ref);
+        return true;
+      });
+      if (deleted) await deleteRoomSubDocs(code);
+    }
+
+    // Players usually just close the app instead of tapping Leave, so their
+    // rooms are never emptied. Now and then (at most every 12 h per phone)
+    // delete a few rooms that are 6+ hours old and have had no player
+    // activity for an hour.
+    const ROOM_SWEEP_KEY = 'susmates_room_sweep_at';
+    const ROOM_SWEEP_EVERY_MS = 12 * 3600000;
+    const ROOM_ABANDONED_AGE_MS = 6 * 3600000;
+    const ROOM_IDLE_MS = 3600000;
+    async function sweepAbandonedRooms() {
+      if (!firebaseReady || isLocalFallback || !db) return;
+      try {
+        const last = Number(localStorage.getItem(ROOM_SWEEP_KEY)) || 0;
+        if (Date.now() - last < ROOM_SWEEP_EVERY_MS) return;
+        localStorage.setItem(ROOM_SWEEP_KEY, String(Date.now()));
+      } catch (e) { return; }
+      try {
+        const now = Date.now();
+        const oldRooms = await getDocs(query(
+          collection(db, 'rooms'),
+          where('createdAt', '<', now - ROOM_ABANDONED_AGE_MS),
+          limit(10)
+        ));
+        for (const roomSnap of oldRooms.docs) {
+          const code = roomSnap.id;
+          if (code === currentRoomCode) continue;
+          const d = roomSnap.data();
+          const presenceSnap = await getDocs(collection(db, 'rooms', code, 'presence'));
+          const lastActive = Math.max(
+            Number(d.hostSeenAt) || 0,
+            ...Object.values(d.presence || {}).map(v => Number(v) || 0),
+            ...presenceSnap.docs.map(p => Number(p.data().at) || 0),
+            0
+          );
+          if (now - lastActive < ROOM_IDLE_MS) continue; // someone is still playing
+          await deleteRoomSubDocs(code);
+          await deleteDocSafe(getRoomDocRef(code));
+        }
+      } catch (e) {
+        console.warn('Room clean-up notice:', e);
+      }
+    }
+
+    async function deleteDocSafe(ref) {
+      const batch = writeBatch(db);
+      batch.delete(ref);
+      await batch.commit();
+    }
+
     function getRoomDocRef(code) {
       return doc(db, 'rooms', code);
     }
@@ -5561,7 +5643,7 @@
           // Remove only ourselves, working on the latest list, so leaving
           // never wipes out someone who joined a moment ago.
           const leaverUid = currentUser.uid;
-          await withTimeout(updateRoomAtomically(leavingCode, (data) => {
+          const outcome = await withTimeout(updateRoomAtomically(leavingCode, (data) => {
             const players = Array.isArray(data.players) ? data.players : [];
             if (!players.some(p => p.uid === leaverUid)) return { result: null };
             const leaver = players.find(p => p.uid === leaverUid);
@@ -5579,8 +5661,10 @@
               }
               return { patch: leavePatch, result: null };
             }
-            return { patch: { isPublic: false, players: [] }, result: null };
+            return { patch: { isPublic: false, players: [] }, result: 'empty' };
           }), 8000);
+          // Last real player gone: delete the room and its chat so nothing piles up.
+          if (outcome === 'empty') await withTimeout(deleteRoomIfStillEmpty(leavingCode), 15000);
         } catch (e) {}
       }
     };
