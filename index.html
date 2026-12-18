@@ -3697,6 +3697,7 @@
       {
         {
           const openRooms = [];
+          const deadRoomIds = [];
           const now = Date.now();
           snapshot.forEach(docSnap => {
             const d = docSnap.data();
@@ -3710,10 +3711,23 @@
                   Number(hostPlayer.lastSeen) || 0,
                   Number(d.createdAt) || 0)
               : 0;
-            if (players.length > 0 && players.length < maxP && (now - hostLastSeen) < 900000) {
+            const isDead = players.length === 0 || (now - hostLastSeen) >= 900000;
+            if (isDead) {
+              deadRoomIds.push(docSnap.id);
+            } else if (players.length < maxP) {
               openRooms.push({ code: docSnap.id, ...d });
             }
           });
+
+          // Dead public rooms (host gone 15+ min, or empty) used to stay in the
+          // query forever and fill its 30-room limit, so newer rooms never
+          // showed up. Take them off the public list; if the host comes back,
+          // their phone makes the room public again (see stampHostSeenIfLobby).
+          if (firebaseReady && !isLocalFallback && db) {
+            deadRoomIds.slice(0, 10).forEach(id => {
+              updateDoc(doc(db, 'rooms', id), { isPublic: false, autoClosedPublic: true }).catch(() => {});
+            });
+          }
 
           openRooms.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
 
@@ -4300,8 +4314,16 @@
     async function stampHostSeenIfLobby() {
       const data = currentRoomData;
       if (!currentRoomCode || !data || data.status !== 'lobby' || data.hostId !== currentUser.uid) return;
-      if (Date.now() - (Number(data.hostSeenAt) || 0) < HOST_SEEN_REFRESH_MS) return;
-      try { await updateDoc(getRoomDocRef(currentRoomCode), { hostSeenAt: Date.now() }); } catch (e) {}
+      const patch = {};
+      if (Date.now() - (Number(data.hostSeenAt) || 0) >= HOST_SEEN_REFRESH_MS) patch.hostSeenAt = Date.now();
+      // The public list hid this room while the host was away: list it again.
+      if (data.autoClosedPublic) {
+        patch.isPublic = true;
+        patch.autoClosedPublic = false;
+        patch.hostSeenAt = Date.now();
+      }
+      if (!Object.keys(patch).length) return;
+      try { await updateDoc(getRoomDocRef(currentRoomCode), patch); } catch (e) {}
     }
 
     async function roomHeartbeatTick() {
@@ -5664,6 +5686,8 @@
         showToast('This setting can only be changed in the lobby before the game starts.', 'warning');
         return;
       }
+      // The host chose Public/Private by hand: forget any automatic hiding.
+      if ('isPublic' in partialSettings) partialSettings = { ...partialSettings, autoClosedPublic: false };
       await saveRoomPatch(partialSettings);
     };
 
