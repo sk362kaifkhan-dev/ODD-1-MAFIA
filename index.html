@@ -3682,7 +3682,11 @@
             const maxP = Number(d.maxPlayers) || 4;
             const hostPlayer = players.find(p => p.uid === d.hostId) || players[0];
             const hostLastSeen = hostPlayer
-              ? (Number((d.presence || {})[hostPlayer.uid]) || Number(hostPlayer.lastSeen) || Number(d.createdAt) || 0)
+              ? Math.max(
+                  Number((d.presence || {})[hostPlayer.uid]) || 0,
+                  Number(d.hostSeenAt) || 0,   // host re-stamps every 3 min while in the lobby
+                  Number(hostPlayer.lastSeen) || 0,
+                  Number(d.createdAt) || 0)
               : 0;
             if (players.length > 0 && players.length < maxP && (now - hostLastSeen) < 900000) {
               openRooms.push({ code: docSnap.id, ...d });
@@ -4251,27 +4255,46 @@
     // =========================================================================
     // 14. ROOM HEARTBEAT (ACTIVE vs AWAY), HOST KICK, FORCE-END VOTE & SCOREBOARD
     // =========================================================================
-    function isPlayerActive(player) {
-      if (!player) return false;
-      if (player.isBot || player.uid === currentUser.uid) return true;
-      const presence = (currentRoomData && currentRoomData.presence) || {};
-      const lastSeen = Number(presence[player.uid]) || Number(player.lastSeen) || Number(player.joinedAt) || 0;
-      return (Date.now() - lastSeen) < 75000;
+    // READ-SAVER presence design:
+    // Each player writes "I'm here" into its OWN small doc, rooms/{code}/presence/{uid}.
+    // Nobody listens to those docs, so heartbeats cost no reads for anyone. They
+    // are read only when someone tries to take over a seat from another phone.
+    // While the room waits in the lobby, the host also stamps `hostSeenAt` into
+    // the room every few minutes so the public rooms list can hide dead rooms.
+    const PRESENCE_HEARTBEAT_MS = 40000;    // how often each player says "I'm here"
+    const HOST_SEEN_REFRESH_MS = 180000;    // lobby only: host stamp for the public list
+
+    function getPresenceDocRef(code, uid) {
+      return doc(db, 'rooms', code, 'presence', uid);
+    }
+
+    async function writeMyPresenceDoc() {
+      if (!currentRoomCode || !firebaseReady || isLocalFallback || !db || !currentUser) return;
+      try {
+        await setDoc(getPresenceDocRef(currentRoomCode, currentUser.uid), { at: Date.now() });
+      } catch (e) {}
+    }
+
+    async function stampHostSeenIfLobby() {
+      const data = currentRoomData;
+      if (!currentRoomCode || !data || data.status !== 'lobby' || data.hostId !== currentUser.uid) return;
+      if (Date.now() - (Number(data.hostSeenAt) || 0) < HOST_SEEN_REFRESH_MS) return;
+      try { await updateDoc(getRoomDocRef(currentRoomCode), { hostSeenAt: Date.now() }); } catch (e) {}
+    }
+
+    async function roomHeartbeatTick() {
+      if (!currentRoomCode || !currentRoomData || !firebaseReady || isLocalFallback || !db) return;
+      const players = currentRoomData.players || [];
+      if (!players.some(p => p.uid === currentUser.uid)) return;
+      await writeMyPresenceDoc();
+      await stampHostSeenIfLobby();
     }
 
     function startRoomHeartbeat() {
       if (roomHeartbeatInterval) clearInterval(roomHeartbeatInterval);
-      roomHeartbeatInterval = setInterval(async () => {
-        if (!currentRoomCode || !currentRoomData || !firebaseReady || isLocalFallback || !db) return;
-        const players = currentRoomData.players || [];
-        if (!players.some(p => p.uid === currentUser.uid)) return;
-
-        // Write only this player's own presence field. Rewriting the whole
-        // players array here used to overwrite fresh scores with stale ones.
-        try {
-          await updateDoc(getRoomDocRef(currentRoomCode), { [`presence.${currentUser.uid}`]: Date.now() });
-        } catch (e) {}
-      }, 30000);
+      // Say "I'm here" right away, so a fresh seat can't be taken over.
+      setTimeout(() => { roomHeartbeatTick(); }, 1500);
+      roomHeartbeatInterval = setInterval(roomHeartbeatTick, PRESENCE_HEARTBEAT_MS);
     }
 
     function stopRoomHeartbeat() {
@@ -4717,7 +4740,6 @@
       const players = data.players || [];
 
       players.forEach(p => {
-        const active = isPlayerActive(p);
         const isMe = p.uid === currentUser.uid;
         const canKick = isHost && !isMe;
         const isPendingKick = pendingKickPlayerUid === p.uid;
@@ -4737,7 +4759,6 @@
             <div class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-slate-950/80 border border-slate-800 text-[10px] font-bold text-slate-200 shrink-0">
               <span class="keep-light-text relative w-5 h-5 rounded-full bg-gradient-to-br ${grad} ${frame.cssClass} flex items-center justify-center font-display text-[9px] font-extrabold text-white">
                 ${escapeHtml(p.name.slice(0, 2).toUpperCase())}
-                <span class="absolute -bottom-0.5 -right-0.5 w-1.5 h-1.5 rounded-full ${active ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'}"></span>
               </span>
               <span class="max-w-[56px] truncate">${escapeHtml(p.name)}</span>
               <span class="text-[9px] font-extrabold text-amber-300">${p.score || 0}p</span>
@@ -5265,8 +5286,8 @@
     // host kicked this player after that time.
     // A player whose phone vanished (private tab, cleared data, lost connection)
     // can take their old seat back by joining with the SAME name once the old
-    // connection has been silent this long (the heartbeat runs every 30 s).
-    const SEAT_TAKEOVER_OFFLINE_MS = 45000;
+    // connection has been silent this long (the heartbeat runs every 40 s).
+    const SEAT_TAKEOVER_OFFLINE_MS = 50000; // one 40 s heartbeat + 10 s for slow networks
 
     // Replaces one uid by another everywhere in the room data (values AND map keys).
     function swapUidDeep(value, oldUid, newUid) {
@@ -5289,7 +5310,23 @@
       return false;
     }
 
+    // Seat takeover needs the old seat's own presence doc (heartbeats no longer
+    // live inside the room). Fetch it only when a takeover is actually tried.
     async function addMeToRoom(code, nickname, sinceJoinedAt = 0) {
+      let outcome = await addMeToRoomOnce(code, nickname, sinceJoinedAt, null);
+      if (outcome && outcome.status === 'need_presence') {
+        let at = 0;
+        try {
+          const s = await getDoc(getPresenceDocRef(code, outcome.uid));
+          if (s.exists()) at = Number(s.data().at) || 0;
+        } catch (e) {}
+        outcome = await addMeToRoomOnce(code, nickname, sinceJoinedAt, { uid: outcome.uid, at });
+        if (outcome && outcome.status === 'need_presence') outcome = { status: 'name_in_use' };
+      }
+      return outcome;
+    }
+
+    async function addMeToRoomOnce(code, nickname, sinceJoinedAt, seatPresence) {
       return updateRoomAtomically(code, (data) => {
         if (sinceJoinedAt) {
           const kickedAt = Number((data.kicked || {})[currentUser.uid]) || 0;
@@ -5341,7 +5378,15 @@
             : -1;
           if (seatIdx !== -1) {
             const oldSeat = players[seatIdx];
-            const lastSeen = Number((data.presence || {})[oldSeat.uid]) || Number(oldSeat.lastSeen) || 0;
+            const usesPresenceDocs = firebaseReady && !isLocalFallback && db;
+            if (usesPresenceDocs && (!seatPresence || seatPresence.uid !== oldSeat.uid)) {
+              return { result: { status: 'need_presence', uid: oldSeat.uid } };
+            }
+            const lastSeen = Math.max(
+              Number(seatPresence && seatPresence.at) || 0,
+              Number((data.presence || {})[oldSeat.uid]) || 0,
+              Number(oldSeat.lastSeen) || 0
+            );
             if (Date.now() - lastSeen < SEAT_TAKEOVER_OFFLINE_MS) {
               return { result: { status: 'name_in_use' } };
             }
@@ -5817,10 +5862,7 @@
     }
 
     async function pingMyPresence() {
-      if (!currentRoomCode || !firebaseReady || isLocalFallback || !db) return;
-      try {
-        await updateDoc(getRoomDocRef(currentRoomCode), { [`presence.${currentUser.uid}`]: Date.now() });
-      } catch (e) {}
+      await writeMyPresenceDoc();
     }
 
     // Re-attaches the live room + chat listeners. A fresh listener delivers the
@@ -6079,7 +6121,6 @@
         if (player) {
           const isMe = player.uid === currentUser.uid;
           const isRoomHost = player.uid === data.hostId;
-          const active = isPlayerActive(player);
           const canKick = isHost && !isMe;
           const isPendingKick = pendingKickPlayerUid === player.uid;
           const grad = AVATAR_COLORS[player.colorIdx % AVATAR_COLORS.length];
@@ -6109,14 +6150,13 @@
                 <div class="flex items-center gap-2.5 min-w-0">
                   <div class="keep-light-text relative w-9 h-9 rounded-xl bg-gradient-to-br ${grad} ${frame.cssClass} flex items-center justify-center font-display font-extrabold text-white text-xs shrink-0 shadow">
                     ${initials}
-                    <span class="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-slate-950 ${active ? 'bg-emerald-400' : 'bg-amber-400'}"></span>
                   </div>
                   <div class="truncate">
                     <div class="flex items-center gap-1">
                       <span class="font-bold text-xs sm:text-sm text-white truncate">${escapeHtml(player.name)}</span>
                       ${isMe ? '<span class="text-[9px] font-bold px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300">YOU</span>' : ''}
                     </div>
-                    <span class="text-[10px] ${active ? 'text-slate-400' : 'text-amber-300 font-semibold'}">
+                    <span class="text-[10px] text-slate-400">
                       ${isRoomHost ? '👑 Host' : escapeHtml(badgeTag)}
                     </span>
                   </div>
@@ -6934,7 +6974,6 @@
     function buildTwoClickVoteCardHtml(player, myVote, isDisabled, hasVotedIndicator) {
       const isPending = !myVote && !isDisabled && pendingVoteTargetUid === player.uid;
       const isSelected = myVote === player.uid;
-      const active = isPlayerActive(player);
       const grad = AVATAR_COLORS[player.colorIdx % AVATAR_COLORS.length];
       const frame = getAvatarFrameObj(player.avatarFrame || 'default');
       const initials = player.name.slice(0, 2).toUpperCase();
@@ -6979,12 +7018,11 @@
           <div class="flex items-center gap-2 min-w-0">
             <div class="keep-light-text relative w-8 h-8 rounded-xl bg-gradient-to-br ${grad} ${frame.cssClass} flex items-center justify-center font-display font-extrabold text-white text-xs shrink-0">
               ${initials}
-              <span class="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full border border-slate-950 ${active ? 'bg-emerald-400' : 'bg-amber-400'}"></span>
             </div>
             <div class="truncate">
               <div class="font-bold text-xs text-white truncate">${escapeHtml(player.name)}</div>
               <div class="text-[10px] ${isSelected ? 'text-rose-300 font-bold' : 'text-slate-400'}">
-                ${isSelected ? '🎯 Your Confirmed Vote' : (hasVotedIndicator ? '✅ Already Voted' : (!active ? '🟡 Away • Tap to vote' : (isDisabled ? 'Alive' : 'Tap to select')))}
+                ${isSelected ? '🎯 Your Confirmed Vote' : (hasVotedIndicator ? '✅ Already Voted' : (isDisabled ? 'Alive' : 'Tap to select'))}
               </div>
             </div>
           </div>
@@ -7753,12 +7791,9 @@
       players.forEach((p, idx) => {
         const pen = DRAW_PEN_PALETTE[idx % DRAW_PEN_PALETTE.length];
         const isCurrentArtist = activePlayer && activePlayer.uid === p.uid;
-        const active = isPlayerActive(p);
-
         legend.innerHTML += `
           <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border shrink-0 ${isCurrentArtist ? 'border-white bg-slate-800 shadow' : 'border-slate-800 bg-slate-950/70'}">
             <span class="w-2.5 h-2.5 rounded-full shrink-0 border border-white/40" style="background-color: ${pen.hex}"></span>
-            <span class="w-1.5 h-1.5 rounded-full shrink-0 ${active ? 'bg-emerald-400' : 'bg-amber-400'}"></span>
             <span class="text-[11px] font-bold text-white">${escapeHtml(p.name)}</span>
             ${isCurrentArtist ? '<span class="text-[9px] font-extrabold text-emerald-300">✏️</span>' : ''}
           </div>
