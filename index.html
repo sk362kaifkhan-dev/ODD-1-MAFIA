@@ -1428,7 +1428,7 @@
                 </span>
               </div>
               <div id="mafia-role-title" class="font-display text-lg sm:text-2xl font-extrabold text-white tracking-tight truncate">
-                🧑‍🌾 INNOCENT VILLAGER
+                Villager
               </div>
             </div>
           </div>
@@ -8201,7 +8201,7 @@
       partnerLine.innerHTML = '';
       if (myRole === 'MAFIA') {
         roleBanner.className = 'role-card keep-light-text cursor-pointer select-none w-full rounded-2xl px-4 py-3 shadow-lg transition-all';
-        roleTitle.textContent = '🔫 YOU ARE THE MAFIA';
+        roleTitle.textContent = 'Mafia';
         roleDesc.textContent = 'Kill one player each night. Act innocent in the day chat.';
         const mafiaMates = (data.players || []).filter(pl => roles[pl.uid] === 'MAFIA' && pl.uid !== currentUser.uid);
         if (mafiaMates.length) {
@@ -8216,21 +8216,21 @@
         }
       } else if (myRole === 'DOCTOR') {
         roleBanner.className = 'role-card keep-light-text cursor-pointer select-none w-full rounded-2xl px-4 py-3 shadow-lg transition-all';
-        roleTitle.textContent = '🩺 YOU ARE THE DOCTOR';
+        roleTitle.textContent = 'Doctor';
         roleDesc.textContent = 'Choose 1 alive player each night to protect from a Mafia attack. You may save yourself only once per game!';
       } else if (myRole === 'DETECTIVE') {
         roleBanner.className = 'role-card keep-light-text cursor-pointer select-none w-full rounded-2xl px-4 py-3 shadow-lg transition-all';
-        roleTitle.textContent = '🔍 YOU ARE THE DETECTIVE';
+        roleTitle.textContent = 'Detective';
         roleDesc.textContent = 'Investigate 1 alive player each night to secretly learn if they are Mafia or Innocent!';
       } else {
         roleBanner.className = 'role-card keep-light-text cursor-pointer select-none w-full rounded-2xl px-4 py-3 shadow-lg transition-all';
-        roleTitle.textContent = '🧑‍🌾 INNOCENT VILLAGER';
+        roleTitle.textContent = 'Villager';
         roleDesc.textContent = 'Watch closely during the morning discussion and vote out the Mafia!';
       }
       if (isPokerFaceOn(data)) {
         // Poker Face Mode: just the role in words. No role icons.
         const plainRole = { MAFIA: 'Mafia', DOCTOR: 'Doctor', DETECTIVE: 'Detective' }[myRole] || 'Villager';
-        roleTitle.textContent = `YOUR ROLE: ${plainRole.toUpperCase()}`;
+        roleTitle.textContent = plainRole;
         const partnerLabel = partnerLine.querySelector('div');
         if (partnerLabel) partnerLabel.textContent = partnerLabel.textContent.replace('🤝 ', '');
       }
